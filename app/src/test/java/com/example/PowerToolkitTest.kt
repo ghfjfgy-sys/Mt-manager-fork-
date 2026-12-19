@@ -126,6 +126,18 @@ class PowerToolkitTest {
         val (rebuilt, newXml) = AxmlCodec.rebuild(doc, listOf("manifest", "package", "com.modified.pkg"))
         assertTrue(newXml.contains("package=\"com.modified.pkg\""))
         assertTrue(AxmlCodec.isBinaryXml(rebuilt))
+
+        val attrs = AxmlCodec.parseAttributes(axml)
+        assertEquals(1, attrs.size)
+        assertEquals("package", attrs.first().attrName)
+        assertEquals("com.example.app", attrs.first().displayValue)
+
+        val patchedAttrBytes = AxmlCodec.patchAttributeValue(axml, 0, "package", "com.patched.via.attr").getOrThrow()
+        assertTrue(AxmlCodec.parse(patchedAttrBytes).getOrThrow().decodedXml.contains("package=\"com.patched.via.attr\""))
+
+        val editedXmlText = doc.decodedXml.replace("com.example.app", "com.edited.from.xml")
+        val compiledBytes = AxmlCodec.applyXmlEdits(axml, editedXmlText).getOrThrow()
+        assertTrue(AxmlCodec.parse(compiledBytes).getOrThrow().decodedXml.contains("package=\"com.edited.from.xml\""))
     }
 
     @Test

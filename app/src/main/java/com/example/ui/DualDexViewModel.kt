@@ -11,24 +11,32 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AiAssistant
 import com.example.data.AiChatMessage
 import com.example.data.AiProposedAction
+import com.example.data.AiReasoningLevel
+import com.example.data.AiToolCall
 import com.example.data.ApkInspector
 import com.example.data.ApkToolkit
 import com.example.data.ChecksumUtil
 import com.example.data.DiffEngine
 import com.example.data.DualDexDirs
+import com.example.data.DualDexNotifications
 import com.example.data.FileRepository
 import com.example.data.KeystoreManager
 import com.example.data.PreferencesStore
 import com.example.data.RootShell
 import com.example.data.SavedSafMount
+import com.example.data.SevenZipReader
 import com.example.data.ShellBackend
 import com.example.data.ShizukuManager
 import com.example.data.ShizukuStatus
+import com.example.data.SplitApkConverter
+import com.example.data.StorageAccessHelper
 import com.example.data.SyntaxHighlighter
+import com.example.data.TarArchiveReader
 import com.example.data.TermuxHelper
 import com.example.model.ActiveOverlay
 import com.example.model.CodeLanguage
 import com.example.model.BookmarkItem
+import com.example.model.DexEntrySummary
 import com.example.model.EditorDocument
 import com.example.model.FileCategory
 import com.example.model.FileEntry
@@ -46,11 +54,16 @@ import com.example.model.SplitMode
 import com.example.model.StorageMount
 import com.example.model.VfsLocation
 import com.example.ui.theme.ThemeMode
+import com.example.ui.theme.ThemeStyle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
@@ -74,6 +87,18 @@ sealed class ActiveDialog {
     data class GoToPath(val currentPath: String) : ActiveDialog()
     data object SortOptions : ActiveDialog()
     data object ToolsMenu : ActiveDialog()
+    data class DexPicker(
+        val apkPath: String,
+        val apkName: String,
+        val dexEntries: List<DexEntrySummary>,
+        val preselected: Set<String> = emptySet()
+    ) : ActiveDialog()
+    data class ApkUpdatedInstall(
+        val apkFile: File,
+        val bakFile: File?,
+        val signed: Boolean,
+        val savedToFallbackCopy: Boolean
+    ) : ActiveDialog()
 }
 
 data class DualDexUiState(
@@ -82,6 +107,7 @@ data class DualDexUiState(
     val activePane: PaneSide = PaneSide.LEFT,
     val splitMode: SplitMode = SplitMode.DUAL,
     val themeMode: ThemeMode = ThemeMode.DARK,
+    val themeStyle: ThemeStyle = ThemeStyle.DUALDEX,
     val mounts: List<StorageMount> = emptyList(),
     val bookmarks: List<BookmarkItem> = emptyList(),
     val recentFiles: List<RecentFileItem> = emptyList(),
@@ -89,6 +115,7 @@ data class DualDexUiState(
     val activeOverlay: ActiveOverlay = ActiveOverlay.None,
     val activeDialog: ActiveDialog = ActiveDialog.None,
     val searchResults: List<SearchResultItem> = emptyList(),
+    val searchHistory: List<String> = emptyList(),
     val isSearching: Boolean = false,
     val isBusy: Boolean = false,
     val busyMessage: String? = null,
@@ -102,9 +129,13 @@ data class DualDexUiState(
     val activeMountIsRw: Boolean = true,
     val aiMessages: List<AiChatMessage> = emptyList(),
     val aiStreamingText: String? = null,
+    val aiStreamingStatus: String? = null,
     val aiIsBusy: Boolean = false,
+    val aiReasoningLevel: AiReasoningLevel = AiReasoningLevel.SMART,
     val aiContextLabel: String? = null,
-    val aiContextBody: String? = null
+    val aiContextBody: String? = null,
+    val lastExportedApkName: String? = null,
+    val defaultKeystoreName: String? = null
 ) {
     val focusedPane: PaneState get() = if (activePane == PaneSide.LEFT) leftPane else rightPane
     val oppositePane: PaneState get() = if (activePane == PaneSide.LEFT) rightPane else leftPane
@@ -133,11 +164,15 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                 showHidden = prefs.loadShowHidden()
             ),
             themeMode = prefs.loadThemeMode(),
+            themeStyle = prefs.loadThemeStyle(),
             bookmarks = prefs.loadBookmarks(),
             recentFiles = prefs.loadRecentFiles(),
             safMounts = prefs.loadSafMounts(),
             rootModeEnabled = prefs.loadRootMode(),
-            shizukuModeEnabled = prefs.loadShizukuMode()
+            shizukuModeEnabled = prefs.loadShizukuMode(),
+            aiReasoningLevel = AiReasoningLevel.fromName(prefs.loadAiReasoningLevel()),
+            defaultKeystoreName = prefs.loadDefaultKeystore(),
+            searchHistory = prefs.loadSearchHistory()
         )
     )
     val uiState: StateFlow<DualDexUiState> = _uiState.asStateFlow()
@@ -145,7 +180,31 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages = _messages.asSharedFlow()
 
+    private val overlayBackStack = ArrayDeque<ActiveOverlay>()
+
+    private fun pushCurrentOverlayIfNeeded() {
+        val current = _uiState.value.activeOverlay
+        if (current !is ActiveOverlay.None && overlayBackStack.lastOrNull() != current) {
+            overlayBackStack.addLast(current)
+            if (overlayBackStack.size > 12) overlayBackStack.removeFirst()
+        }
+    }
+
+    private fun replaceOverlay(next: ActiveOverlay, pushCurrent: Boolean = false) {
+        if (pushCurrent) {
+            val current = _uiState.value.activeOverlay
+            if (current !is ActiveOverlay.None && current != next && overlayBackStack.lastOrNull() != current) {
+                overlayBackStack.addLast(current)
+                if (overlayBackStack.size > 12) overlayBackStack.removeFirst()
+            }
+        } else {
+            overlayBackStack.clear()
+        }
+        _uiState.update { it.copy(activeOverlay = next) }
+    }
+
     init {
+        DualDexNotifications.ensureChannels(application)
         ShizukuManager.registerListeners()
         viewModelScope.launch {
             ShizukuManager.status.collect { st ->
@@ -401,6 +460,12 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(themeMode = mode) }
     }
 
+    fun setThemeStyle(style: ThemeStyle) {
+        prefs.saveThemeStyle(style)
+        _uiState.update { it.copy(themeStyle = style) }
+        toast("Style: ${style.label}")
+    }
+
     fun refreshPane(side: PaneSide) {
         val pane = if (side == PaneSide.LEFT) _uiState.value.leftPane else _uiState.value.rightPane
         updatePane(side) { it.copy(isLoading = true, errorMessage = null) }
@@ -437,14 +502,29 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun navigateTo(side: PaneSide, location: VfsLocation, pushHistory: Boolean = true) {
+        val resolvedLocation = if (
+            location is VfsLocation.Local &&
+            StorageAccessHelper.isScopedAndroidRestrictedPath(location.path) &&
+            !(_uiState.value.shizukuModeEnabled && ShizukuManager.isReady())
+        ) {
+            val matchedSaf = _uiState.value.mounts.firstOrNull { m ->
+                m.isSafMount &&
+                    m.location is VfsLocation.Saf &&
+                    m.label.isNotBlank() &&
+                    location.path.replace('\\', '/').contains(m.label.trim('/'), ignoreCase = true)
+            }?.location
+            matchedSaf ?: location
+        } else {
+            location
+        }
         updatePane(side) { pane ->
-            val newHistory = if (pushHistory && pane.location != location) {
+            val newHistory = if (pushHistory && pane.location != resolvedLocation) {
                 (pane.historyBack + pane.location).takeLast(20)
             } else {
                 pane.historyBack
             }
             pane.copy(
-                location = location,
+                location = resolvedLocation,
                 selectedIds = emptySet(),
                 lastSwipedId = null,
                 filterQuery = "",
@@ -537,7 +617,7 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         // File tap behaviors (MT Manager signature actions!)
         when (entry.category) {
             FileCategory.APK -> {
-                if (!entry.isFromArchive && !entry.isSaf) {
+                if (!entry.isSaf) {
                     _uiState.update { it.copy(activeDialog = ActiveDialog.ApkChoice(entry)) }
                 } else {
                     openInHexEditor(entry)
@@ -824,10 +904,26 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             }
 
             when {
-                errors.isNotEmpty() && recycledCount == 0 && deletedCount == 0 -> toast(errors.first())
-                recycledCount > 0 && deletedCount > 0 -> toast("Recycled $recycledCount · Deleted $deletedCount item(s)")
-                recycledCount > 0 -> toast("Moved $recycledCount item(s) to DualDex/.recycle (7d)")
-                else -> toast("Deleted $deletedCount item(s)")
+                errors.isNotEmpty() && recycledCount == 0 && deletedCount == 0 -> {
+                    val err = errors.first()
+                    toast(err)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_DELETE, "Delete Failed", err, isError = true)
+                }
+                recycledCount > 0 && deletedCount > 0 -> {
+                    val msg = "Recycled $recycledCount · Deleted $deletedCount item(s)"
+                    toast(msg)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_DELETE, "Delete Complete", msg)
+                }
+                recycledCount > 0 -> {
+                    val msg = "Moved $recycledCount item(s) to DualDex/.recycle (7d)"
+                    toast(msg)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_DELETE, "Moved to Recycle Bin", msg)
+                }
+                else -> {
+                    val msg = "Deleted $deletedCount item(s)"
+                    toast(msg)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_DELETE, "Delete Complete", msg)
+                }
             }
             clearSelection(side)
             refreshBoth()
@@ -848,8 +944,17 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
 
     fun copyOrMoveExplicit(entries: List<FileEntry>, destLocation: VfsLocation, move: Boolean) {
         val srcSide = _uiState.value.activePane
+        val ctx = getApplication<Application>()
+        val verb = if (move) "Moving" else "Copying"
+        val doneVerb = if (move) "Moved" else "Copied"
         viewModelScope.launch {
-            setBusy(true, if (move) "Moving ${entries.size} item(s)..." else "Copying ${entries.size} item(s)...")
+            setBusy(true, "$verb ${entries.size} item(s)...")
+            DualDexNotifications.notifyProgress(
+                ctx,
+                DualDexNotifications.NOTIF_COPY_MOVE,
+                "$verb ${entries.size} item(s)",
+                "→ ${destLocation.shortLabel()}"
+            )
             repo.copyOrMoveEntries(
                 entries,
                 destLocation,
@@ -858,11 +963,17 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                 useShizuku = _uiState.value.shizukuModeEnabled
             )
                 .onSuccess { count ->
-                    toast("${if (move) "Moved" else "Copied"} $count item(s) → ${destLocation.shortLabel()}")
+                    val msg = "$doneVerb $count item(s) → ${destLocation.shortLabel()}"
+                    toast(msg)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_COPY_MOVE, "$doneVerb Complete", msg)
                     clearSelection(srcSide)
                     refreshBoth()
                 }
-                .onFailure { toast(it.message ?: "Transfer failed") }
+                .onFailure {
+                    val err = it.message ?: "Transfer failed"
+                    toast(err)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_COPY_MOVE, "$doneVerb Failed", err, isError = true)
+                }
             setBusy(false)
         }
     }
@@ -873,18 +984,26 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             toast("Switch to a local folder to create archives")
             return
         }
+        val ctx = getApplication<Application>()
         val finalName = if (zipName.endsWith(".zip", ignoreCase = true)) zipName.trim() else "${zipName.trim()}.zip"
         val destPath = File(loc.path, finalName).absolutePath
         dismissDialog()
         viewModelScope.launch {
             setBusy(true, "Compressing $finalName...")
+            DualDexNotifications.notifyProgress(ctx, DualDexNotifications.NOTIF_ARCHIVE, "Compressing", finalName)
             repo.compressToZip(entries, destPath)
                 .onSuccess {
-                    toast("Created archive: ${it.name}")
+                    val msg = "Created archive: ${it.name}"
+                    toast(msg)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_ARCHIVE, "Archive Created", msg)
                     clearSelection(_uiState.value.activePane)
                     refreshBoth()
                 }
-                .onFailure { toast(it.message ?: "Compression failed") }
+                .onFailure {
+                    val err = it.message ?: "Compression failed"
+                    toast(err)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_ARCHIVE, "Compression Failed", err, isError = true)
+                }
             setBusy(false)
         }
     }
@@ -895,16 +1014,24 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             toast("Extract destination must be a local folder")
             return
         }
+        val ctx = getApplication<Application>()
         val baseDir = File(targetLoc.path, File(entry.path).nameWithoutExtension)
         dismissDialog()
         viewModelScope.launch {
             setBusy(true, "Extracting ${entry.name}...")
+            DualDexNotifications.notifyProgress(ctx, DualDexNotifications.NOTIF_ARCHIVE, "Extracting", entry.name)
             repo.extractFullArchive(entry.path, baseDir)
                 .onSuccess { count ->
-                    toast("Extracted $count files to ${baseDir.name}/")
+                    val msg = "Extracted $count files to ${baseDir.name}/"
+                    toast(msg)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_ARCHIVE, "Extraction Complete", msg)
                     refreshBoth()
                 }
-                .onFailure { toast(it.message ?: "Extraction failed") }
+                .onFailure {
+                    val err = it.message ?: "Extraction failed"
+                    toast(err)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_ARCHIVE, "Extraction Failed", err, isError = true)
+                }
             setBusy(false)
         }
     }
@@ -941,15 +1068,24 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                 .onSuccess { text ->
                     recordRecentFile(entry)
                     val lang = SyntaxHighlighter.detectLanguage(entry.name)
+                    val isZipWritableArchive = entry.isFromArchive &&
+                        entry.archivePath != null &&
+                        !SevenZipReader.isSevenZip(entry.archivePath) &&
+                        !TarArchiveReader.isTarOrGzip(entry.archivePath)
                     val needsPriv = !entry.isFromArchive && !entry.isSaf && !entry.isWritable
                     val hasPriv = (useRoot && rootAvail) || shizukuReady
-                    val readOnly = entry.isFromArchive || (needsPriv && !hasPriv)
+                    val readOnly = (entry.isFromArchive && !isZipWritableArchive) || (needsPriv && !hasPriv)
+                    val canonicalSource = if (entry.isFromArchive && entry.archivePath != null) {
+                        "${entry.archivePath}!/${entry.archiveEntryPath ?: entry.name}"
+                    } else {
+                        entry.path
+                    }
                     _uiState.update {
                         it.copy(
                             activeOverlay = ActiveOverlay.Editor(
                                 EditorDocument(
                                     title = entry.name,
-                                    sourcePath = entry.path,
+                                    sourcePath = canonicalSource,
                                     isArchiveEntry = entry.isFromArchive,
                                     archivePath = entry.archivePath,
                                     archiveEntryPath = entry.archiveEntryPath,
@@ -1085,6 +1221,10 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             toast("This file is read-only")
             return
         }
+        if (ov.doc.isArchiveEntry && ov.doc.archivePath != null) {
+            saveEditorToArchive(signApk = false, closeAfter = false)
+            return
+        }
         viewModelScope.launch {
             repo.writeText(
                 path = ov.doc.sourcePath,
@@ -1105,11 +1245,41 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                             )
                         )
                     }
-                    toast(if (ov.doc.requiresRootSave) "Saved ${ov.doc.title} via Root (.bak created)" else "Saved ${ov.doc.title}")
+                    toast(if (ov.doc.requiresRootSave) "Saved ${ov.doc.title} via Root (.bak updated)" else "Saved ${ov.doc.title} (.bak updated)")
                     refreshBoth()
                 }
                 .onFailure { toast("Save failed: ${it.message}") }
         }
+    }
+
+    fun saveEditorToArchive(signApk: Boolean, closeAfter: Boolean = false) {
+        val ov = _uiState.value.activeOverlay as? ActiveOverlay.Editor ?: return
+        val archivePath = ov.doc.archivePath ?: run {
+            saveEditorDocument()
+            return
+        }
+        val entryPath = ov.doc.archiveEntryPath ?: ov.doc.title
+        val updatedContent = ov.doc.content
+        saveArchiveEntryBytes(
+            archivePath = archivePath,
+            entryPath = entryPath,
+            bytes = updatedContent.toByteArray(Charsets.UTF_8),
+            signApk = signApk,
+            closeAfter = closeAfter,
+            onArchiveSuccess = {
+                _uiState.update { state ->
+                    val cur = state.activeOverlay as? ActiveOverlay.Editor ?: return@update state
+                    state.copy(
+                        activeOverlay = ActiveOverlay.Editor(
+                            cur.doc.copy(
+                                originalContent = updatedContent,
+                                lastSavedAt = System.currentTimeMillis()
+                            )
+                        )
+                    )
+                }
+            }
+        )
     }
 
     // --- Overlays: Hex Editor ---
@@ -1125,13 +1295,25 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             repo.readHexPage(entry, pageOffset, 512, useRoot = useRoot, useShizuku = useShizuku)
                 .onSuccess { (totalSize, bytes) ->
                     recordRecentFile(entry)
-                    val ro = entry.isFromArchive || entry.isSaf || (!entry.isWritable && !(useRoot && rootAvail) && !shizukuReady)
+                    val isZipWritableArchive = entry.isFromArchive &&
+                        entry.archivePath != null &&
+                        !SevenZipReader.isSevenZip(entry.archivePath) &&
+                        !TarArchiveReader.isTarOrGzip(entry.archivePath)
+                    val ro = (entry.isFromArchive && !isZipWritableArchive) ||
+                        entry.isSaf ||
+                        (!entry.isWritable && !(useRoot && rootAvail) && !shizukuReady)
+                    val canonicalSource = if (entry.isFromArchive && entry.archivePath != null) {
+                        "${entry.archivePath}!/${entry.archiveEntryPath ?: entry.name}"
+                    } else {
+                        entry.path
+                    }
+                    pushCurrentOverlayIfNeeded()
                     _uiState.update {
                         it.copy(
                             activeOverlay = ActiveOverlay.Hex(
                                 HexDocument(
                                     title = entry.name,
-                                    sourcePath = entry.path,
+                                    sourcePath = canonicalSource,
                                     totalSize = totalSize,
                                     pageOffset = pageOffset,
                                     pageSize = 512,
@@ -1266,6 +1448,10 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
     fun saveHexDocument() {
         val ov = _uiState.value.activeOverlay as? ActiveOverlay.Hex ?: return
         if (ov.doc.isReadOnly || ov.doc.modifiedOffsets.isEmpty()) return
+        if (ov.doc.isArchiveEntry && ov.doc.archivePath != null) {
+            saveHexToArchive(signApk = false, closeAfter = false)
+            return
+        }
         viewModelScope.launch {
             repo.applyHexPatches(
                 ov.doc.sourcePath,
@@ -1274,7 +1460,7 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                 useShizuku = _uiState.value.shizukuModeEnabled
             )
                 .onSuccess {
-                    toast("Patched ${ov.doc.modifiedOffsets.size} byte(s) in ${ov.doc.title}")
+                    toast("Patched ${ov.doc.modifiedOffsets.size} byte(s) in ${ov.doc.title} (.bak updated)")
                     val reloadedOffset = ov.doc.pageOffset
                     val entry = FileEntry(
                         id = ov.doc.sourcePath,
@@ -1292,6 +1478,118 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun saveHexToArchive(signApk: Boolean, closeAfter: Boolean = false) {
+        val ov = _uiState.value.activeOverlay as? ActiveOverlay.Hex ?: return
+        val doc = ov.doc
+        val archivePath = doc.archivePath ?: run {
+            saveHexDocument()
+            return
+        }
+        val entryPath = doc.archiveEntryPath ?: doc.title
+        val patches = doc.modifiedOffsets.toMap()
+        if (patches.isEmpty()) return
+        viewModelScope.launch {
+            setBusy(true, if (signApk) "Updating & signing APK..." else "Updating archive entry...")
+            val fullBytesRes = ApkToolkit.extractEntry(archivePath, entryPath, maxBytes = 64 * 1024 * 1024)
+            if (fullBytesRes.isFailure) {
+                setBusy(false)
+                toast("Cannot read entry bytes: ${fullBytesRes.exceptionOrNull()?.message}")
+                return@launch
+            }
+            val patched = fullBytesRes.getOrThrow().copyOf()
+            patches.forEach { (off, b) ->
+                val idx = off.toInt()
+                if (idx in patched.indices) patched[idx] = b
+            }
+            saveArchiveEntryBytesInternal(
+                archivePath = archivePath,
+                entryPath = entryPath,
+                bytes = patched,
+                signApk = signApk,
+                closeAfter = closeAfter,
+                onArchiveSuccess = {
+                    val refreshedStart = doc.pageOffset.toInt().coerceIn(0, patched.size)
+                    val refreshedEnd = (refreshedStart + doc.pageSize).coerceAtMost(patched.size)
+                    _uiState.update { state ->
+                        val cur = state.activeOverlay as? ActiveOverlay.Hex ?: return@update state
+                        state.copy(
+                            activeOverlay = ActiveOverlay.Hex(
+                                cur.doc.copy(
+                                    bytes = patched.copyOfRange(refreshedStart, refreshedEnd),
+                                    modifiedOffsets = emptyMap(),
+                                    undoEdits = emptyList()
+                                )
+                            )
+                        )
+                    }
+                }
+            )
+            setBusy(false)
+        }
+    }
+
+    fun saveArchiveEntryBytes(
+        archivePath: String,
+        entryPath: String,
+        bytes: ByteArray,
+        signApk: Boolean,
+        closeAfter: Boolean = false,
+        onArchiveSuccess: (() -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            setBusy(true, if (signApk) "Updating & signing APK (v1+v2+v3)..." else "Repacking archive & .bak...")
+            saveArchiveEntryBytesInternal(archivePath, entryPath, bytes, signApk, closeAfter, onArchiveSuccess)
+            setBusy(false)
+        }
+    }
+
+    private suspend fun saveArchiveEntryBytesInternal(
+        archivePath: String,
+        entryPath: String,
+        bytes: ByteArray,
+        signApk: Boolean,
+        closeAfter: Boolean,
+        onArchiveSuccess: (() -> Unit)? = null
+    ) {
+        val ctx = getApplication<Application>()
+        val fallbackDir = DualDexDirs.apksDir(ctx)
+        ApkToolkit.updateApkEntriesInPlace(
+            context = ctx,
+            archivePath = archivePath,
+            replacements = mapOf(entryPath to bytes),
+            signApk = signApk,
+            fallbackDir = fallbackDir,
+            useRoot = _uiState.value.rootModeEnabled,
+            useShizuku = _uiState.value.shizukuModeEnabled
+        ).onSuccess { rep ->
+            onArchiveSuccess?.invoke()
+            if (closeAfter && _uiState.value.activeOverlay !is ActiveOverlay.None) {
+                closeOverlay()
+            }
+            refreshBoth()
+            val isApk = rep.outputApk.name.endsWith(".apk", ignoreCase = true) ||
+                SplitApkConverter.isSplitBundle(rep.outputApk.name)
+            if (isApk) {
+                _uiState.update {
+                    it.copy(
+                        lastExportedApkName = rep.outputApk.name,
+                        activeDialog = ActiveDialog.ApkUpdatedInstall(
+                            apkFile = rep.outputApk,
+                            bakFile = rep.bakFile,
+                            signed = rep.signed,
+                            savedToFallbackCopy = rep.savedToFallbackCopy
+                        )
+                    )
+                }
+            } else {
+                val bakNote = rep.bakFile?.let { " (${it.name} updated)" }.orEmpty()
+                toast("Updated $entryPath in ${rep.outputApk.name}$bakNote")
+            }
+        }.onFailure { err ->
+            toast("Archive update failed: ${err.message}")
+        }
+    }
+
     // --- Overlays: APK Inspector & Installed Apps ---
 
     fun inspectApk(apkPath: String, isInstalled: Boolean = false) {
@@ -1300,7 +1598,7 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             setBusy(true, "Inspecting APK & DEX headers...")
             runCatching { ApkInspector.inspectApkFile(getApplication(), apkPath, isInstalled) }
                 .onSuccess { details ->
-                    _uiState.update { it.copy(activeOverlay = ActiveOverlay.Apk(details)) }
+                    replaceOverlay(ActiveOverlay.Apk(details), pushCurrent = true)
                 }
                 .onFailure { toast("APK inspection failed: ${it.message}") }
             setBusy(false)
@@ -1313,7 +1611,13 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             setBusy(true, "Loading installed apps...")
             runCatching { ApkInspector.loadInstalledApps(getApplication()) }
                 .onSuccess { apps ->
-                    _uiState.update { it.copy(activeOverlay = ActiveOverlay.InstalledApps(apps)) }
+                    overlayBackStack.clear()
+                    _uiState.update {
+                        it.copy(
+                            activeOverlay = ActiveOverlay.InstalledApps(apps),
+                            lastExportedApkName = null
+                        )
+                    }
                 }
                 .onFailure { toast("Failed to query apps: ${it.message}") }
             setBusy(false)
@@ -1321,63 +1625,168 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun copyApkToActivePane(app: InstalledAppSummary) {
-        val destDir = DualDexDirs.apksDir(getApplication())
+        val ctx = getApplication<Application>()
+        val destDir = DualDexDirs.apksDir(ctx)
         val fileName = "${app.packageName}_${app.versionName}.apk".replace(" ", "_")
         viewModelScope.launch {
             setBusy(true, "Exporting APK to DualDex/apks/...")
+            DualDexNotifications.notifyProgress(ctx, DualDexNotifications.NOTIF_EXPORT_APK, "Exporting APK", fileName)
             repo.copyExternalApkToDir(app.apkPath, fileName, destDir)
                 .onSuccess { dst ->
-                    toast("Saved ${dst.name} → DualDex/apks/")
+                    val msg = "Saved ${dst.name} → DualDex/apks/"
+                    _uiState.update { it.copy(lastExportedApkName = dst.name) }
+                    toast(msg)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_EXPORT_APK, "APK Exported", msg)
                     refreshBoth()
                 }
-                .onFailure { toast("APK copy failed: ${it.message}") }
+                .onFailure {
+                    val err = "APK copy failed: ${it.message}"
+                    toast(err)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_EXPORT_APK, "APK Export Failed", err, isError = true)
+                }
             setBusy(false)
         }
+    }
+
+    fun openExtractedApksFolder() {
+        dismissDialog()
+        overlayBackStack.clear()
+        val apksDir = DualDexDirs.apksDir(getApplication())
+        _uiState.update {
+            it.copy(
+                activeOverlay = ActiveOverlay.None,
+                lastExportedApkName = null
+            )
+        }
+        navigateTo(_uiState.value.activePane, VfsLocation.Local(apksDir.absolutePath))
     }
 
     fun browseApkContents(apkPath: String) {
-        _uiState.update { it.copy(activeOverlay = ActiveOverlay.None) }
+        overlayBackStack.clear()
+        _uiState.update { it.copy(activeOverlay = ActiveOverlay.None, lastExportedApkName = null) }
         navigateTo(_uiState.value.activePane, VfsLocation.Archive(apkPath, ""))
     }
 
-    fun openApkDex(apkPath: String, preferredDex: String = "classes.dex") {
+    fun openApkDex(
+        apkPath: String,
+        preferredDex: String = "classes.dex",
+        askPickerIfMulti: Boolean = true
+    ) {
         dismissDialog()
         viewModelScope.launch {
-            setBusy(true, "Opening $preferredDex...")
-            val dexList = ApkToolkit.listDexEntries(apkPath)
-            val targetDex = if (preferredDex in dexList) preferredDex else (dexList.firstOrNull() ?: preferredDex)
-            ApkToolkit.extractEntry(apkPath, targetDex)
-                .onSuccess { bytes ->
-                    _uiState.update {
-                        it.copy(
-                            activeOverlay = ActiveOverlay.DexTools(
-                                sourcePath = "$apkPath!/$targetDex",
-                                fileName = targetDex,
-                                bytes = bytes
-                            )
-                        )
-                    }
-                }
-                .onFailure { toast("Cannot open DEX inside APK: ${it.message}") }
-            setBusy(false)
+            setBusy(true, "Scanning DEX entries...")
+            val dexDetails = ApkToolkit.listDexEntryDetails(apkPath)
+            if (dexDetails.isEmpty()) {
+                setBusy(false)
+                toast("No classes*.dex found inside APK")
+                return@launch
+            }
+            if (askPickerIfMulti && dexDetails.size > 1) {
+                setBusy(false)
+                openDialog(
+                    ActiveDialog.DexPicker(
+                        apkPath = apkPath,
+                        apkName = File(apkPath).name,
+                        dexEntries = dexDetails
+                    )
+                )
+                return@launch
+            }
+            val dexNames = dexDetails.map { it.name }
+            val targetDex = if (preferredDex in dexNames) preferredDex else dexNames.first()
+            openApkDexSelectionInternal(apkPath, listOf(targetDex), dexNames)
         }
+    }
+
+    fun openApkDexSelection(apkPath: String, selectedDexNames: List<String>) {
+        dismissDialog()
+        if (selectedDexNames.isEmpty()) return
+        viewModelScope.launch {
+            setBusy(
+                true,
+                if (selectedDexNames.size == 1) "Opening ${selectedDexNames.first()}..."
+                else "Loading ${selectedDexNames.size} DEX files..."
+            )
+            val allNames = ApkToolkit.listDexEntries(apkPath)
+            openApkDexSelectionInternal(apkPath, selectedDexNames, allNames)
+        }
+    }
+
+    fun reopenApkDexPicker(apkPath: String, currentLoadedNames: List<String>) {
+        viewModelScope.launch {
+            setBusy(true, "Loading DEX list...")
+            val dexDetails = ApkToolkit.listDexEntryDetails(apkPath)
+            setBusy(false)
+            if (dexDetails.isEmpty()) {
+                toast("No DEX entries found in APK")
+                return@launch
+            }
+            openDialog(
+                ActiveDialog.DexPicker(
+                    apkPath = apkPath,
+                    apkName = File(apkPath).name,
+                    dexEntries = dexDetails,
+                    preselected = currentLoadedNames.toSet()
+                )
+            )
+        }
+    }
+
+    private suspend fun openApkDexSelectionInternal(
+        apkPath: String,
+        selectedDexNames: List<String>,
+        allDexNames: List<String>
+    ) {
+        ApkToolkit.extractDexEntries(apkPath, selectedDexNames)
+            .onSuccess { slices ->
+                val primary = slices.first()
+                val label = if (slices.size == 1) primary.name else "${slices.size} DEX files"
+                replaceOverlay(
+                    ActiveOverlay.DexTools(
+                        sourcePath = "$apkPath!/$label",
+                        fileName = primary.name,
+                        bytes = primary.bytes,
+                        multiDexEntries = slices,
+                        availableApkDexNames = allDexNames,
+                        apkPath = apkPath
+                    ),
+                    pushCurrent = _uiState.value.activeOverlay !is ActiveOverlay.DexTools
+                )
+            }
+            .onFailure { toast("Cannot open DEX inside APK: ${it.message}") }
+        setBusy(false)
+    }
+
+    private suspend fun resolveEffectiveApkPath(apkOrBundlePath: String): String {
+        if (SplitApkConverter.isSplitBundle(apkOrBundlePath) && !apkOrBundlePath.contains("!/")) {
+            val baseEntry = SplitApkConverter.inspectBundle(File(apkOrBundlePath)).getOrNull()?.baseApkEntry
+            if (!baseEntry.isNullOrBlank()) {
+                return "$apkOrBundlePath!/$baseEntry"
+            }
+        }
+        return apkOrBundlePath
     }
 
     fun openApkArsc(apkPath: String) {
         dismissDialog()
         viewModelScope.launch {
             setBusy(true, "Parsing resources.arsc...")
-            ApkToolkit.extractEntry(apkPath, "resources.arsc")
+            val targetApk = resolveEffectiveApkPath(apkPath)
+            ApkToolkit.extractEntry(
+                apkPath = targetApk,
+                entryName = "resources.arsc",
+                useRoot = _uiState.value.rootModeEnabled,
+                useShizuku = _uiState.value.shizukuModeEnabled
+            )
                 .onSuccess { bytes ->
-                    _uiState.update {
-                        it.copy(
-                            activeOverlay = ActiveOverlay.ArscEditor(
-                                sourcePath = "$apkPath!/resources.arsc",
-                                fileName = "resources.arsc",
-                                bytes = bytes
-                            )
-                        )
-                    }
+                    replaceOverlay(
+                        ActiveOverlay.ArscEditor(
+                            sourcePath = "$targetApk!/resources.arsc",
+                            fileName = "resources.arsc",
+                            bytes = bytes
+                        ),
+                        pushCurrent = true
+                    )
                 }
                 .onFailure { toast("Cannot open resources.arsc: ${it.message}") }
             setBusy(false)
@@ -1388,17 +1797,23 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         dismissDialog()
         viewModelScope.launch {
             setBusy(true, "Decoding AndroidManifest.xml...")
-            ApkToolkit.extractEntry(apkPath, "AndroidManifest.xml", maxBytes = 4 * 1024 * 1024)
+            val targetApk = resolveEffectiveApkPath(apkPath)
+            ApkToolkit.extractEntry(
+                apkPath = targetApk,
+                entryName = "AndroidManifest.xml",
+                maxBytes = 4 * 1024 * 1024,
+                useRoot = _uiState.value.rootModeEnabled,
+                useShizuku = _uiState.value.shizukuModeEnabled
+            )
                 .onSuccess { bytes ->
-                    _uiState.update {
-                        it.copy(
-                            activeOverlay = ActiveOverlay.AxmlEditor(
-                                sourcePath = "$apkPath!/AndroidManifest.xml",
-                                fileName = "AndroidManifest.xml",
-                                bytes = bytes
-                            )
-                        )
-                    }
+                    replaceOverlay(
+                        ActiveOverlay.AxmlEditor(
+                            sourcePath = "$targetApk!/AndroidManifest.xml",
+                            fileName = "AndroidManifest.xml",
+                            bytes = bytes
+                        ),
+                        pushCurrent = true
+                    )
                 }
                 .onFailure { toast("Cannot open AndroidManifest.xml: ${it.message}") }
             setBusy(false)
@@ -1445,7 +1860,7 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         val safeName = if (outputName.endsWith(".apk", ignoreCase = true)) outputName else "$outputName.apk"
         val destFile = File(outDir, safeName)
         viewModelScope.launch {
-            setBusy(true, "Signing APK (JAR v1 SHA-256)...")
+            setBusy(true, "Aligning & signing APK (v1 + v2 + v3)...")
             ApkToolkit.signApkV1WithKeystore(
                 apkPath = apkPath,
                 keystoreFile = keystore,
@@ -1453,17 +1868,115 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                 alias = alias.takeIf { it.isNotBlank() },
                 destFile = destFile
             ).onSuccess { rep ->
-                toast("Signed ${rep.outputFile.name} [${rep.aliasUsed}] (v1 JAR SHA-256)")
+                toast("Signed ${rep.outputFile.name} [${rep.aliasUsed}] (v1+v2+v3 SHA-256)")
                 refreshBoth()
             }.onFailure { toast("Sign failed: ${it.message}") }
             setBusy(false)
         }
     }
 
-    fun openSmaliCodeSnippet(title: String, smaliCode: String) {
-        _uiState.update {
-            it.copy(activeOverlay = ActiveOverlay.SmaliStudio(title, smaliCode, null))
+    fun setDefaultKeystore(fileName: String?) {
+        prefs.saveDefaultKeystore(fileName)
+        _uiState.update { it.copy(defaultKeystoreName = fileName) }
+    }
+
+    fun signApkWithTempKey(apkPath: String, outputName: String) {
+        dismissDialog()
+        val ctx = getApplication<Application>()
+        val loc = _uiState.value.focusedPane.location
+        val outDir = if (loc is VfsLocation.Local && File(loc.path).canWrite()) File(loc.path) else repo.workspaceDir
+        val safeName = if (outputName.endsWith(".apk", ignoreCase = true)) outputName else "$outputName.apk"
+        val destFile = File(outDir, safeName)
+        viewModelScope.launch {
+            setBusy(true, "Generating temp key & signing (v1+v2+v3)...")
+            KeystoreManager.generateOrGetTempKey(ctx)
+                .onSuccess { ks ->
+                    ApkToolkit.signApkV1WithKeystore(
+                        apkPath = apkPath,
+                        keystoreFile = ks,
+                        storePassword = KeystoreManager.TEMP_KEY_PASSWORD,
+                        alias = KeystoreManager.TEMP_KEY_ALIAS,
+                        destFile = destFile
+                    ).onSuccess { rep ->
+                        toast("Signed ${rep.outputFile.name} with Temp Key (v1+v2+v3)")
+                        refreshBoth()
+                    }.onFailure { toast("Temp sign failed: ${it.message}") }
+                }
+                .onFailure { toast("Temp key failed: ${it.message}") }
+            setBusy(false)
         }
+    }
+
+    fun restoreFromBak(entry: FileEntry) {
+        dismissDialog()
+        val src = File(entry.path)
+        val bakFile = if (FileRepository.isBakFile(src.name)) src else FileRepository.bakFileFor(src)
+        viewModelScope.launch {
+            FileRepository.restoreFromBak(bakFile)
+                .onSuccess { target ->
+                    toast("Restored ${target.name} from ${bakFile.name}")
+                    refreshBoth()
+                }
+                .onFailure { toast("Restore failed: ${it.message}") }
+        }
+    }
+
+    fun swapWithBak(entry: FileEntry) {
+        dismissDialog()
+        val file = File(entry.path)
+        viewModelScope.launch {
+            FileRepository.swapWithBak(file)
+                .onSuccess { (orig, bak) ->
+                    toast("Swapped ${orig.name} ⇄ ${bak.name}")
+                    refreshBoth()
+                }
+                .onFailure { toast("Swap failed: ${it.message}") }
+        }
+    }
+
+    fun compareWithBak(path: String) {
+        dismissDialog()
+        val file = File(path)
+        val isBak = FileRepository.isBakFile(file.name)
+        val orig = if (isBak) FileRepository.bakTargetFor(file) else file
+        val bak = if (isBak) file else FileRepository.bakFileFor(file)
+        if (!orig.exists() || !bak.exists()) {
+            toast("Both ${orig.name} and ${bak.name} are required to compare")
+            return
+        }
+        val origEntry = FileEntry(
+            id = orig.absolutePath, name = orig.name, path = orig.absolutePath,
+            isDirectory = false, sizeBytes = orig.length(), lastModified = orig.lastModified(),
+            category = FileRepository.classifyFile(orig.name)
+        )
+        val bakEntry = FileEntry(
+            id = bak.absolutePath, name = bak.name, path = bak.absolutePath,
+            isDirectory = false, sizeBytes = bak.length(), lastModified = bak.lastModified(),
+            category = FileRepository.classifyFile(bak.name)
+        )
+        compareEntries(bakEntry, origEntry)
+    }
+
+    fun restoreBakByPath(sourcePath: String) {
+        val file = File(sourcePath)
+        val bak = if (FileRepository.isBakFile(file.name)) file else FileRepository.bakFileFor(file)
+        if (!bak.exists()) {
+            toast("No backup found: ${bak.name}")
+            return
+        }
+        viewModelScope.launch {
+            FileRepository.restoreFromBak(bak)
+                .onSuccess { target ->
+                    toast("Restored ${target.name} from .bak")
+                    refreshBoth()
+                    closeOverlay()
+                }
+                .onFailure { toast("Restore failed: ${it.message}") }
+        }
+    }
+
+    fun openSmaliCodeSnippet(title: String, smaliCode: String) {
+        replaceOverlay(ActiveOverlay.SmaliStudio(title, smaliCode, null), pushCurrent = true)
     }
 
     // --- Overlays: Image Preview ---
@@ -1528,14 +2041,25 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
 
     // --- Overlays: Global Search ---
 
+    private var searchJob: Job? = null
+
     fun openSearchOverlay() {
         dismissDialog()
+        searchJob?.cancel()
+        searchJob = null
         _uiState.update {
             it.copy(
                 searchResults = emptyList(),
+                isSearching = false,
                 activeOverlay = ActiveOverlay.Search(it.focusedPane.location)
             )
         }
+    }
+
+    fun cancelSearch() {
+        searchJob?.cancel()
+        searchJob = null
+        _uiState.update { it.copy(isSearching = false) }
     }
 
     fun executeSearch(
@@ -1543,33 +2067,121 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         searchContent: Boolean,
         useRegex: Boolean,
         caseSensitive: Boolean,
-        includeArchives: Boolean
+        includeArchives: Boolean,
+        scope: String = "CURRENT",
+        includeDeepBinary: Boolean = true,
+        recordHistory: Boolean = false
     ) {
-        val ov = _uiState.value.activeOverlay as? ActiveOverlay.Search ?: return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isSearching = true) }
-            repo.search(
-                rootLocation = ov.rootLocation,
-                query = query,
+        val state = _uiState.value
+        val ov = state.activeOverlay as? ActiveOverlay.Search ?: return
+        searchJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update { it.copy(searchResults = emptyList(), isSearching = false) }
+            return
+        }
+        if (recordHistory) {
+            recordSearchHistory(trimmed)
+        }
+        val roots = when (scope) {
+            "BOTH" -> listOf(state.leftPane.location, state.rightPane.location)
+            "INTERNAL" -> {
+                val extRoot = android.os.Environment.getExternalStorageDirectory()
+                listOf(VfsLocation.Local(extRoot.absolutePath))
+            }
+            else -> listOf(ov.rootLocation)
+        }
+        val shellBackend = when {
+            state.rootAvailable && state.rootModeEnabled -> ShellBackend.ROOT_SU
+            state.shizukuModeEnabled &&
+                (state.shizukuStatus == ShizukuStatus.CONNECTED_SHELL ||
+                    state.shizukuStatus == ShizukuStatus.CONNECTED_ROOT) -> ShellBackend.SHIZUKU
+            else -> null
+        }
+        _uiState.update { it.copy(searchResults = emptyList(), isSearching = true) }
+        searchJob = viewModelScope.launch {
+            repo.searchStreaming(
+                roots = roots,
+                query = trimmed,
                 searchContent = searchContent,
                 useRegex = useRegex,
                 caseSensitive = caseSensitive,
-                includeArchives = includeArchives
-            ).onSuccess { list ->
-                _uiState.update { it.copy(searchResults = list, isSearching = false) }
-            }.onFailure { err ->
-                _uiState.update { it.copy(isSearching = false) }
-                toast("Search error: ${err.message}")
-            }
+                includeArchives = includeArchives,
+                includeDeepBinary = includeDeepBinary,
+                shellBackend = shellBackend,
+                maxResults = 500
+            )
+                .catch { err ->
+                    if (err !is CancellationException) {
+                        toast("Search error: ${err.message}")
+                    }
+                }
+                .onCompletion {
+                    _uiState.update { it.copy(isSearching = false) }
+                }
+                .collect { partial ->
+                    _uiState.update { it.copy(searchResults = partial) }
+                }
         }
     }
 
+    fun recordSearchHistory(query: String) {
+        val q = query.trim()
+        if (q.length < 2) return
+        val updated = (listOf(q) + _uiState.value.searchHistory.filterNot { it == q }).take(10)
+        prefs.saveSearchHistory(updated)
+        _uiState.update { it.copy(searchHistory = updated) }
+    }
+
+    fun clearSearchHistory() {
+        prefs.saveSearchHistory(emptyList())
+        _uiState.update { it.copy(searchHistory = emptyList()) }
+    }
+
+    fun jumpToSearchResultFolder(item: SearchResultItem) {
+        cancelSearch()
+        val activeSide = _uiState.value.activePane
+        overlayBackStack.clear()
+        _uiState.update { it.copy(activeOverlay = ActiveOverlay.None, lastExportedApkName = null) }
+        val target = when {
+            item.isInsideArchive && item.archivePath != null -> {
+                val innerParent = item.archiveEntryPath
+                    ?.trimEnd('/')
+                    ?.substringBeforeLast('/', "")
+                    ?: ""
+                VfsLocation.Archive(item.archivePath, innerParent)
+            }
+            item.isDirectory -> VfsLocation.Local(item.path)
+            else -> VfsLocation.Local(item.parentPath)
+        }
+        navigateTo(activeSide, target)
+    }
+
     fun openSearchResult(item: SearchResultItem) {
+        cancelSearch()
         val activeSide = _uiState.value.activePane
         if (item.isDirectory && !item.isInsideArchive) {
-            _uiState.update { it.copy(activeOverlay = ActiveOverlay.None) }
+            overlayBackStack.clear()
+            _uiState.update { it.copy(activeOverlay = ActiveOverlay.None, lastExportedApkName = null) }
             navigateTo(activeSide, VfsLocation.Local(item.path))
             return
+        }
+        if (item.isInsideArchive && item.archivePath != null && !item.isDirectory) {
+            val ep = item.archiveEntryPath ?: item.path
+            when {
+                ep.endsWith(".dex", ignoreCase = true) -> {
+                    openApkDex(item.archivePath, ep, askPickerIfMulti = false)
+                    return
+                }
+                ep.equals("AndroidManifest.xml", ignoreCase = true) -> {
+                    openApkManifest(item.archivePath)
+                    return
+                }
+                ep.equals("resources.arsc", ignoreCase = true) -> {
+                    openApkArsc(item.archivePath)
+                    return
+                }
+            }
         }
         val entry = FileEntry(
             id = if (item.isInsideArchive) "zip::${item.archivePath}::${item.archiveEntryPath}" else item.path,
@@ -1583,11 +2195,14 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             archivePath = item.archivePath,
             archiveEntryPath = item.archiveEntryPath
         )
-        if (!item.isDirectory) {
-            openInCodeEditor(entry)
-        } else if (item.isInsideArchive && item.archivePath != null) {
-            _uiState.update { it.copy(activeOverlay = ActiveOverlay.None) }
-            navigateTo(activeSide, VfsLocation.Archive(item.archivePath, item.archiveEntryPath ?: ""))
+        when {
+            item.isDirectory && item.isInsideArchive && item.archivePath != null -> {
+                overlayBackStack.clear()
+                _uiState.update { it.copy(activeOverlay = ActiveOverlay.None, lastExportedApkName = null) }
+                navigateTo(activeSide, VfsLocation.Archive(item.archivePath, item.archiveEntryPath ?: ""))
+            }
+            !item.isDirectory && item.name.endsWith(".dex", ignoreCase = true) -> openDexTools(entry)
+            !item.isDirectory -> openInCodeEditor(entry)
         }
     }
 
@@ -1681,19 +2296,61 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun closeOverlay() {
-        _uiState.update { it.copy(activeOverlay = ActiveOverlay.None) }
+        val prev = overlayBackStack.removeLastOrNull()
+        if (prev != null) {
+            _uiState.update { it.copy(activeOverlay = prev) }
+        } else {
+            _uiState.update {
+                it.copy(
+                    activeOverlay = ActiveOverlay.None,
+                    lastExportedApkName = null
+                )
+            }
+        }
+    }
+
+    fun dismissOverlaysToRoot() {
+        overlayBackStack.clear()
+        _uiState.update {
+            it.copy(
+                activeOverlay = ActiveOverlay.None,
+                lastExportedApkName = null
+            )
+        }
     }
 
     // --- New Power Toolkit Overlays ---
 
-    private suspend fun readEntryRawBytes(entry: FileEntry, maxBytes: Int = 8 * 1024 * 1024): Result<ByteArray> =
-        repo.readHexPage(
+    private suspend fun readEntryRawBytes(entry: FileEntry, maxBytes: Int = 8 * 1024 * 1024): Result<ByteArray> {
+        if (entry.isFromArchive &&
+            entry.archivePath != null &&
+            entry.archiveEntryPath != null &&
+            !SevenZipReader.isSevenZip(entry.archivePath) &&
+            !TarArchiveReader.isTarOrGzip(entry.archivePath)
+        ) {
+            return ApkToolkit.extractEntry(
+                apkPath = entry.archivePath,
+                entryName = entry.archiveEntryPath,
+                maxBytes = maxBytes,
+                useRoot = _uiState.value.rootModeEnabled,
+                useShizuku = _uiState.value.shizukuModeEnabled
+            )
+        }
+        return repo.readHexPage(
             entry = entry,
             offset = 0L,
             length = maxBytes,
             useRoot = _uiState.value.rootModeEnabled,
             useShizuku = _uiState.value.shizukuModeEnabled
         ).map { it.second }
+    }
+
+    private fun resolveEntrySourcePath(entry: FileEntry): String =
+        if (entry.isFromArchive && entry.archivePath != null) {
+            "${entry.archivePath}!/${entry.archiveEntryPath ?: entry.name}"
+        } else {
+            entry.path
+        }
 
     fun openDexTools(entry: FileEntry) {
         dismissDialog()
@@ -1701,7 +2358,16 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             setBusy(true, "Loading DEX binary...")
             readEntryRawBytes(entry, 8 * 1024 * 1024)
                 .onSuccess { bytes ->
-                    _uiState.update { it.copy(activeOverlay = ActiveOverlay.DexTools(entry.path, entry.name, bytes)) }
+                    _uiState.update {
+                        it.copy(
+                            activeOverlay = ActiveOverlay.DexTools(
+                                sourcePath = resolveEntrySourcePath(entry),
+                                fileName = entry.name,
+                                bytes = bytes,
+                                apkPath = entry.archivePath?.takeIf { p -> p.endsWith(".apk", ignoreCase = true) }
+                            )
+                        )
+                    }
                 }
                 .onFailure { toast("Cannot read DEX: ${it.message}") }
             setBusy(false)
@@ -1714,7 +2380,15 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             setBusy(true, "Parsing resources.arsc...")
             readEntryRawBytes(entry, 8 * 1024 * 1024)
                 .onSuccess { bytes ->
-                    _uiState.update { it.copy(activeOverlay = ActiveOverlay.ArscEditor(entry.path, entry.name, bytes)) }
+                    _uiState.update {
+                        it.copy(
+                            activeOverlay = ActiveOverlay.ArscEditor(
+                                sourcePath = resolveEntrySourcePath(entry),
+                                fileName = entry.name,
+                                bytes = bytes
+                            )
+                        )
+                    }
                 }
                 .onFailure { toast("Cannot read ARSC: ${it.message}") }
             setBusy(false)
@@ -1726,7 +2400,15 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val raw = readEntryRawBytes(entry, 2 * 1024 * 1024).getOrNull()
             if (raw != null && com.example.data.AxmlCodec.isBinaryXml(raw)) {
-                _uiState.update { it.copy(activeOverlay = ActiveOverlay.AxmlEditor(entry.path, entry.name, raw)) }
+                _uiState.update {
+                    it.copy(
+                        activeOverlay = ActiveOverlay.AxmlEditor(
+                            sourcePath = resolveEntrySourcePath(entry),
+                            fileName = entry.name,
+                            bytes = raw
+                        )
+                    )
+                }
             } else {
                 openInCodeEditor(entry)
             }
@@ -1739,7 +2421,15 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             setBusy(true, "Decoding AXML...")
             readEntryRawBytes(entry, 2 * 1024 * 1024)
                 .onSuccess { bytes ->
-                    _uiState.update { it.copy(activeOverlay = ActiveOverlay.AxmlEditor(entry.path, entry.name, bytes)) }
+                    _uiState.update {
+                        it.copy(
+                            activeOverlay = ActiveOverlay.AxmlEditor(
+                                sourcePath = resolveEntrySourcePath(entry),
+                                fileName = entry.name,
+                                bytes = bytes
+                            )
+                        )
+                    }
                 }
                 .onFailure { toast("Cannot read XML: ${it.message}") }
             setBusy(false)
@@ -1800,6 +2490,11 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(activeOverlay = ActiveOverlay.RecycleBin) }
     }
 
+    fun openSecretCodes() {
+        dismissDialog()
+        _uiState.update { it.copy(activeOverlay = ActiveOverlay.SecretCodes) }
+    }
+
     fun openDualDexFolder() {
         dismissDialog()
         val root = DualDexDirs.ensureStructure(getApplication())
@@ -1808,6 +2503,7 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
 
     fun openAiWithCustomContext(label: String, body: String, autoPrompt: String? = null) {
         dismissDialog()
+        pushCurrentOverlayIfNeeded()
         _uiState.update {
             it.copy(
                 aiContextLabel = label,
@@ -1832,6 +2528,11 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             toast("APK file not found: ${entry.name}")
             return
         }
+        if (!StorageAccessHelper.canInstallPackages(ctx)) {
+            toast("Enable 'Install unknown apps' for DualDex, then tap Install again")
+            StorageAccessHelper.openUnknownSourcesSettings(ctx)
+            return
+        }
         runCatching {
             val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -1841,6 +2542,65 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             ctx.startActivity(intent)
         }.onFailure {
             toast("Cannot launch installer directly for this path. Copy to app storage or use Share.")
+        }
+    }
+
+    fun convertSplitBundleToApk(entry: FileEntry) {
+        dismissDialog()
+        if (entry.isFromArchive || entry.isSaf || entry.isDirectory) {
+            toast("Copy the bundle to local storage before converting")
+            return
+        }
+        val ctx = getApplication<Application>()
+        val src = File(entry.path)
+        val apksDir = DualDexDirs.apksDir(ctx)
+        val baseName = entry.name.substringBeforeLast('.')
+        val destApk = File(apksDir, "${baseName}_merged.apk")
+        val obbDir = File(apksDir, "${baseName}_obb")
+        viewModelScope.launch {
+            setBusy(true, "Converting ${entry.name} → single .apk...")
+            DualDexNotifications.notifyProgress(ctx, DualDexNotifications.NOTIF_EXPORT_APK, "Converting Split Bundle", entry.name)
+            SplitApkConverter.mergeToSingleApk(src, destApk, extractObbDir = obbDir)
+                .onSuccess { res ->
+                    _uiState.update { it.copy(lastExportedApkName = res.outputFile.name) }
+                    val obbNote = if (res.extractedObbCount > 0) ", ${res.extractedObbCount} OBB extracted" else ""
+                    val msg = "Merged ${res.mergedSplitsCount} splits → DualDex/apks/${res.outputFile.name} (unsigned$obbNote)"
+                    toast(msg)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_EXPORT_APK, "Split APK Merged", msg)
+                    refreshBoth()
+                }
+                .onFailure { err ->
+                    val msg = "Convert failed: ${err.message}"
+                    toast(msg)
+                    DualDexNotifications.notifyComplete(ctx, DualDexNotifications.NOTIF_EXPORT_APK, "Convert Failed", msg, isError = true)
+                }
+            setBusy(false)
+        }
+    }
+
+    fun installSplitBundle(entry: FileEntry) {
+        dismissDialog()
+        if (entry.isFromArchive || entry.isSaf || entry.isDirectory) {
+            toast("Copy the bundle to local storage before installing")
+            return
+        }
+        val ctx = getApplication<Application>()
+        if (!StorageAccessHelper.canInstallPackages(ctx)) {
+            toast("Enable 'Install unknown apps' for DualDex, then try again")
+            StorageAccessHelper.openUnknownSourcesSettings(ctx)
+            return
+        }
+        val src = File(entry.path)
+        viewModelScope.launch {
+            setBusy(true, "Preparing split install session...")
+            SplitApkConverter.installSplitBundle(ctx, src)
+                .onSuccess { count ->
+                    toast("Submitted $count split APKs to Android installer")
+                }
+                .onFailure { err ->
+                    toast("Split install failed: ${err.message}")
+                }
+            setBusy(false)
         }
     }
 
@@ -1947,13 +2707,26 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(aiMessages = emptyList(), aiStreamingText = null) }
     }
 
+    fun hasAskedNotificationPerm(): Boolean = prefs.hasAskedNotificationPerm()
+
+    fun markNotificationPermAsked() = prefs.setAskedNotificationPerm(true)
+
+    fun setAiReasoningLevel(level: AiReasoningLevel) {
+        prefs.saveAiReasoningLevel(level.name)
+        _uiState.update { it.copy(aiReasoningLevel = level) }
+        toast("AI mode: ${level.label}")
+    }
+
     fun sendAiPrompt(userText: String) {
         val trimmed = userText.trim()
         if (trimmed.isEmpty() || _uiState.value.aiIsBusy) return
+        val ctx = getApplication<Application>()
         val priorHistory = _uiState.value.aiMessages
         val activePath = (_uiState.value.focusedPane.location as? VfsLocation.Local)?.path
             ?: repo.workspaceDir.absolutePath
+        val oppositePath = (_uiState.value.oppositePane.location as? VfsLocation.Local)?.path.orEmpty()
         val ctxBody = _uiState.value.aiContextBody
+        val reasoning = _uiState.value.aiReasoningLevel
 
         val userMsg = AiChatMessage(
             id = "u_${System.currentTimeMillis()}",
@@ -1964,12 +2737,17 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             it.copy(
                 aiMessages = it.aiMessages + userMsg,
                 aiStreamingText = "",
+                aiStreamingStatus = "Thinking (${reasoning.label})...",
                 aiIsBusy = true
             )
         }
 
         val fullPrompt = buildString {
+            appendLine(AiAssistant.deviceContextLine())
             appendLine("Active pane folder: $activePath")
+            if (oppositePath.isNotBlank() && oppositePath != activePath) {
+                appendLine("Opposite pane folder: $oppositePath")
+            }
             if (!ctxBody.isNullOrBlank()) {
                 appendLine("Attached context:")
                 appendLine(ctxBody)
@@ -1979,27 +2757,40 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         }
 
         viewModelScope.launch {
-            val result = AiAssistant.streamReply(
+            val result = AiAssistant.runAgentTurn(
                 history = priorHistory,
                 userPrompt = fullPrompt,
+                reasoningLevel = reasoning,
+                toolExecutor = { tc -> executeAiTool(tc, activePath) },
+                onStatus = { status ->
+                    _uiState.update { it.copy(aiStreamingStatus = status) }
+                },
                 onChunk = { accumulated ->
                     _uiState.update { it.copy(aiStreamingText = accumulated) }
                 }
             )
-            result.onSuccess { (cleanText, actions) ->
+            result.onSuccess { (cleanText, actions, trace) ->
                 val modelMsg = AiChatMessage(
                     id = "m_${System.currentTimeMillis()}",
                     isUser = false,
                     text = cleanText,
-                    actions = actions
+                    actions = actions,
+                    toolTrace = trace
                 )
                 _uiState.update {
                     it.copy(
                         aiMessages = it.aiMessages + modelMsg,
                         aiStreamingText = null,
+                        aiStreamingStatus = null,
                         aiIsBusy = false
                     )
                 }
+                DualDexNotifications.notifyComplete(
+                    ctx,
+                    DualDexNotifications.NOTIF_AI,
+                    "DualDex AI Ready",
+                    cleanText.take(140)
+                )
             }.onFailure { err ->
                 val errMsg = AiChatMessage(
                     id = "e_${System.currentTimeMillis()}",
@@ -2011,9 +2802,120 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(
                         aiMessages = it.aiMessages + errMsg,
                         aiStreamingText = null,
+                        aiStreamingStatus = null,
                         aiIsBusy = false
                     )
                 }
+            }
+        }
+    }
+
+    private suspend fun executeAiTool(tc: AiToolCall, activePath: String): String {
+        val useRoot = _uiState.value.rootModeEnabled
+        val useShizuku = _uiState.value.shizukuModeEnabled
+        val rootAvail = _uiState.value.rootAvailable
+        val backend = when {
+            useRoot && rootAvail -> ShellBackend.ROOT_SU
+            useShizuku && ShizukuManager.isReady() -> ShellBackend.SHIZUKU
+            else -> ShellBackend.LOCAL_SH
+        }
+        return when (tc.tool) {
+            "list_dir" -> {
+                val target = tc.path.ifBlank { activePath }
+                val res = repo.listLocation(
+                    location = VfsLocation.Local(target),
+                    sortField = SortField.NAME,
+                    ascending = true,
+                    showHidden = true,
+                    filterQuery = "",
+                    useRoot = useRoot,
+                    useShizuku = useShizuku
+                )
+                res.map { entries ->
+                    entries.filterNot { it.isParentLink }.take(120).joinToString("\n") { e ->
+                        if (e.isDirectory) "[DIR]  ${e.name}/"
+                        else "[FILE] ${e.name} (${FileRepository.formatSize(e.sizeBytes)})"
+                    }.ifBlank { "(empty directory)" }
+                }.getOrElse { "Error listing $target: ${it.message}" }
+            }
+            "read_file" -> {
+                val target = File(tc.path.ifBlank { return "Missing path" })
+                val entry = FileEntry(
+                    id = target.absolutePath,
+                    name = target.name,
+                    path = target.absolutePath,
+                    isDirectory = false,
+                    sizeBytes = if (target.exists()) target.length() else 0L,
+                    lastModified = target.lastModified(),
+                    category = FileRepository.classifyFile(target.name)
+                )
+                repo.readText(entry, useRoot = useRoot, useShizuku = useShizuku)
+                    .map { it.take(tc.maxChars) }
+                    .getOrElse { "Error reading ${target.absolutePath}: ${it.message}" }
+            }
+            "search_files" -> {
+                val dir = tc.path.ifBlank { activePath }
+                val q = tc.query.trim()
+                if (q.isEmpty()) return "Missing search query"
+                repo.search(
+                    rootLocation = VfsLocation.Local(dir),
+                    query = q,
+                    searchContent = true,
+                    useRegex = false,
+                    caseSensitive = false,
+                    includeArchives = false
+                ).map { hits ->
+                    hits.take(40).joinToString("\n") { h ->
+                        val extra = h.matchPreview?.let { " :: L${h.matchLine ?: 0} $it" }.orEmpty()
+                        "${h.path}$extra"
+                    }.ifBlank { "No matches for '$q' under $dir" }
+                }.getOrElse { "Search failed: ${it.message}" }
+            }
+            "inspect_apk" -> {
+                val target = tc.path.ifBlank { return "Missing APK path" }
+                runCatching {
+                    val d = ApkInspector.inspectApkFile(getApplication(), target, isInstalled = false)
+                    buildString {
+                        appendLine("Package: ${d.packageName} (${d.appLabel})")
+                        appendLine("Version: ${d.versionName} (${d.versionCode})")
+                        appendLine("minSdk: ${d.minSdk} | targetSdk: ${d.targetSdk}")
+                        appendLine("Size: ${d.apkSize} bytes | ABIs: ${d.entryStats.nativeAbis.joinToString()}")
+                        appendLine("DEX: ${d.entryStats.dexSummary.joinToString { "${it.name} (${it.classDefsSize} classes)" }}")
+                        appendLine("Permissions (${d.permissions.size}): ${d.permissions.take(35).joinToString()}")
+                        appendLine("Manifest strings:\n${d.manifestPreviewStrings.take(40).joinToString("\n")}")
+                    }
+                }.getOrElse { "APK inspection failed: ${it.message}" }
+            }
+            "run_readonly" -> {
+                val cmd = tc.command.trim()
+                if (cmd.isEmpty()) return "Empty command"
+                val firstWord = cmd.substringBefore(' ').substringAfterLast('/').lowercase()
+                val allowed = setOf(
+                    "ls", "cat", "head", "tail", "grep", "find", "getprop",
+                    "logcat", "uname", "df", "id", "stat", "file", "wc", "pwd", "echo"
+                )
+                if (firstWord !in allowed) {
+                    "Command '$firstWord' is not in the automatic read-only tool allowlist. Propose it as a <<<DUALDEX_ACTION run_command card for user approval."
+                } else {
+                    val out = TermuxHelper.runCommand(cmd, activePath, backend, timeoutSec = 15L)
+                    val combined = buildString {
+                        if (out.stdout.isNotBlank()) append(out.stdout)
+                        if (out.stderr.isNotBlank()) {
+                            if (isNotEmpty()) append("\n")
+                            append("STDERR: ").append(out.stderr)
+                        }
+                    }.trim()
+                    "[${backend.label} exit ${out.exitCode}]\n${combined.take(10_000).ifBlank { "(no output)" }}"
+                }
+            }
+            else -> "Unknown tool: ${tc.tool}"
+        }
+    }
+
+    fun applyAllAiActions(messageId: String, actions: List<AiProposedAction>) {
+        actions.forEach { act ->
+            if (!act.applied && !act.dismissed) {
+                applyAiAction(messageId, act)
             }
         }
     }

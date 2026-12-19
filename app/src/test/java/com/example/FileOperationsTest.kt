@@ -208,4 +208,51 @@ class FileOperationsTest {
         assertFalse(ShizukuManager.isReady())
         assertEquals(ShizukuStatus.NOT_RUNNING, ShizukuManager.status.value)
     }
+
+    @Test
+    fun deepSearch_findsFileNamesCodeLinesAndInsideZipContent() = runTest {
+        val ctx = RuntimeEnvironment.getApplication()
+        val repo = FileRepository(ctx)
+        val root = tempFolder.newFolder("deepSearch")
+
+        // 1. Source file whose filename AND multiple lines match "token"
+        val codeFile = File(root, "token_helper.kt").apply {
+            writeText(
+                "val firstToken = \"abc\"\n" +
+                    "fun unrelated() = Unit\n" +
+                    "val secondToken = \"xyz\"\n"
+            )
+        }
+        assertTrue(codeFile.exists())
+
+        // 2. Zip archive containing a nested file with matching line content
+        val zipFile = File(root, "bundle.zip")
+        java.util.zip.ZipOutputStream(zipFile.outputStream()).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("res/config.json"))
+            zos.write("""{"apiToken":"live_secret_123"}""".toByteArray())
+            zos.closeEntry()
+        }
+
+        var hits: List<com.example.model.SearchResultItem> = emptyList()
+        repo.searchStreaming(
+            roots = listOf(VfsLocation.Local(root.absolutePath)),
+            query = "token",
+            searchContent = true,
+            useRegex = false,
+            caseSensitive = false,
+            includeArchives = true,
+            includeDeepBinary = true
+        ).collect { hits = it }
+
+        assertTrue("Expected filename hit", hits.any { it.matchKind == "NAME" && it.name == "token_helper.kt" })
+        assertEquals(
+            "Expected multiple matching code lines even when filename matches",
+            2,
+            hits.count { !it.isInsideArchive && it.matchKind == "CONTENT" && it.name == "token_helper.kt" }
+        )
+        assertTrue(
+            "Expected content match inside ZIP entry",
+            hits.any { it.isInsideArchive && it.matchKind == "CONTENT" && it.path == "res/config.json" }
+        )
+    }
 }

@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Dialpad
 import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.FileCopy
@@ -50,6 +51,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -69,14 +71,20 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.data.FileRepository
+import com.example.model.DexEntrySummary
 import com.example.model.FileCategory
 import com.example.model.FileEntry
 import com.example.model.FilePropertiesData
 import com.example.model.SortField
 import com.example.ui.theme.JetBrainsMonoFont
 import com.example.ui.theme.LocalDualDexColors
+import com.example.ui.theme.LocalThemeStyle
+import com.example.ui.theme.ThemeStyle
 
 @Composable
 fun CreateItemDialog(
@@ -382,9 +390,14 @@ fun ApkChoiceDialog(
     onOptimizeApk: (stripSig: Boolean) -> Unit,
     onInspect: () -> Unit,
     onOpenHex: () -> Unit,
-    onProperties: () -> Unit
+    onProperties: () -> Unit,
+    onConvertSplitToApk: () -> Unit = {},
+    onInstallSplitBundle: () -> Unit = {}
 ) {
     val ext = LocalDualDexColors.current
+    val isSplitBundle = remember(entry.name) {
+        com.example.data.SplitApkConverter.isSplitBundle(entry.name)
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -399,7 +412,7 @@ fun ApkChoiceDialog(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = FileRepository.formatSize(entry.sizeBytes),
+                        text = FileRepository.formatSize(entry.sizeBytes) + if (isSplitBundle) " · Split Bundle" else "",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -408,21 +421,38 @@ fun ApkChoiceDialog(
         },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                DialogActionRow(Icons.Filled.Android, ext.apkColor, "Install APK (System Installer)") { onInstallApk() }
-                DialogActionRow(Icons.Filled.AutoAwesome, ext.activePaneBorder, "Ask AI RE Expert (Convert / Fix)") { onAskAi() }
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = ext.borderSubtle)
-                DialogActionRow(Icons.Filled.FolderZip, ext.archiveColor, "View (Browse APK as ZIP)") { onBrowseZip() }
-                DialogActionRow(Icons.Filled.Code, ext.apkColor, "Dex Editor Plus (classes.dex)") { onOpenDexPlus() }
-                DialogActionRow(Icons.Filled.Code, ext.folderColor, "ARSC Editor Plus (resources.arsc)") { onOpenArsc() }
-                DialogActionRow(Icons.Filled.Code, ext.activePaneBorder, "Manifest AXML Editor") { onOpenAxml() }
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = ext.borderSubtle)
-                DialogActionRow(Icons.Filled.Security, ext.apkColor, "Sign APK (Custom Keystore)") { onSignApk() }
-                DialogActionRow(Icons.Filled.FolderZip, ext.codeColor, "Optimize & Align (Keep Sig)") { onOptimizeApk(false) }
-                DialogActionRow(Icons.Filled.Delete, MaterialTheme.colorScheme.error, "Kill Signature & Repack") { onOptimizeApk(true) }
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = ext.borderSubtle)
-                DialogActionRow(Icons.Filled.Android, ext.apkColor, "APK Inspector (Overview & Perms)") { onInspect() }
-                DialogActionRow(Icons.Filled.Memory, ext.hexColor, "Open in Hex Editor") { onOpenHex() }
-                DialogActionRow(Icons.Filled.Info, MaterialTheme.colorScheme.onSurfaceVariant, "Properties & Checksums") { onProperties() }
+                if (entry.isFromArchive && entry.archivePath != null) {
+                    DialogActionRow(Icons.Filled.Code, ext.activePaneBorder, "Manifest AXML Editor") { onOpenAxml() }
+                    DialogActionRow(Icons.Filled.Code, ext.folderColor, "ARSC Editor Plus (resources.arsc)") { onOpenArsc() }
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = ext.borderSubtle)
+                    DialogActionRow(Icons.Filled.Memory, ext.hexColor, "Open in Hex Editor") { onOpenHex() }
+                    DialogActionRow(Icons.Filled.Info, MaterialTheme.colorScheme.onSurfaceVariant, "Properties & Checksums") { onProperties() }
+                } else if (isSplitBundle) {
+                    DialogActionRow(Icons.Filled.Android, ext.apkColor, "Install Split Bundle (PackageInstaller)") { onInstallSplitBundle() }
+                    DialogActionRow(Icons.Filled.Code, ext.activePaneBorder, "Manifest AXML Editor (base.apk)") { onOpenAxml() }
+                    DialogActionRow(Icons.Filled.FolderZip, ext.activePaneBorder, "Convert to Single APK (.apk)") { onConvertSplitToApk() }
+                    DialogActionRow(Icons.Filled.FolderZip, ext.archiveColor, "View Contents (Browse Bundle)") { onBrowseZip() }
+                    DialogActionRow(Icons.Filled.AutoAwesome, ext.activePaneBorder, "Ask AI RE Expert") { onAskAi() }
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = ext.borderSubtle)
+                    DialogActionRow(Icons.Filled.Memory, ext.hexColor, "Open in Hex Editor") { onOpenHex() }
+                    DialogActionRow(Icons.Filled.Info, MaterialTheme.colorScheme.onSurfaceVariant, "Properties & Checksums") { onProperties() }
+                } else {
+                    DialogActionRow(Icons.Filled.Android, ext.apkColor, "Install APK (System Installer)") { onInstallApk() }
+                    DialogActionRow(Icons.Filled.AutoAwesome, ext.activePaneBorder, "Ask AI RE Expert (Convert / Fix)") { onAskAi() }
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = ext.borderSubtle)
+                    DialogActionRow(Icons.Filled.FolderZip, ext.archiveColor, "View (Browse APK as ZIP)") { onBrowseZip() }
+                    DialogActionRow(Icons.Filled.Code, ext.apkColor, "Dex Editor Plus (classes*.dex)") { onOpenDexPlus() }
+                    DialogActionRow(Icons.Filled.Code, ext.folderColor, "ARSC Editor Plus (resources.arsc)") { onOpenArsc() }
+                    DialogActionRow(Icons.Filled.Code, ext.activePaneBorder, "Manifest AXML Editor") { onOpenAxml() }
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = ext.borderSubtle)
+                    DialogActionRow(Icons.Filled.Security, ext.apkColor, "Sign APK (Custom Keystore)") { onSignApk() }
+                    DialogActionRow(Icons.Filled.FolderZip, ext.codeColor, "Optimize & Align (Keep Sig)") { onOptimizeApk(false) }
+                    DialogActionRow(Icons.Filled.Delete, MaterialTheme.colorScheme.error, "Kill Signature & Repack") { onOptimizeApk(true) }
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = ext.borderSubtle)
+                    DialogActionRow(Icons.Filled.Android, ext.apkColor, "APK Inspector (Overview & Perms)") { onInspect() }
+                    DialogActionRow(Icons.Filled.Memory, ext.hexColor, "Open in Hex Editor") { onOpenHex() }
+                    DialogActionRow(Icons.Filled.Info, MaterialTheme.colorScheme.onSurfaceVariant, "Properties & Checksums") { onProperties() }
+                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
@@ -433,21 +463,39 @@ fun ApkChoiceDialog(
 fun ApkSignDialog(
     apkName: String,
     savedKeystores: List<java.io.File>,
+    defaultKeystoreName: String? = null,
     onDismiss: () -> Unit,
     onManageKeys: () -> Unit,
+    onSignWithTempKey: (outputName: String) -> Unit = {},
     onConfirmSign: (keystore: java.io.File, storePassword: String, alias: String, outputName: String) -> Unit
 ) {
     val ext = LocalDualDexColors.current
-    var selectedIdx by remember { mutableStateOf(0) }
-    var password by remember { mutableStateOf("") }
-    var alias by remember { mutableStateOf("") }
+    val initialIdx = remember(savedKeystores, defaultKeystoreName) {
+        val idx = savedKeystores.indexOfFirst { it.name == defaultKeystoreName }
+        if (idx >= 0) idx else 0
+    }
+    var selectedIdx by remember { mutableStateOf(initialIdx) }
+    var password by remember {
+        mutableStateOf(
+            if (savedKeystores.getOrNull(initialIdx)?.name == com.example.data.KeystoreManager.TEMP_KEY_FILENAME)
+                com.example.data.KeystoreManager.TEMP_KEY_PASSWORD
+            else ""
+        )
+    }
+    var alias by remember {
+        mutableStateOf(
+            if (savedKeystores.getOrNull(initialIdx)?.name == com.example.data.KeystoreManager.TEMP_KEY_FILENAME)
+                com.example.data.KeystoreManager.TEMP_KEY_ALIAS
+            else ""
+        )
+    }
     var outputName by remember {
         mutableStateOf("${apkName.substringBeforeLast('.')}_signed.apk")
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Sign APK (JAR v1 SHA-256)", style = MaterialTheme.typography.titleMedium) },
+        title = { Text("Sign APK (v1 + v2 + v3 SHA-256)", style = MaterialTheme.typography.titleMedium) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -458,6 +506,12 @@ fun ApkSignDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                OutlinedButton(
+                    onClick = { onSignWithTempKey(outputName) },
+                    modifier = Modifier.fillMaxWidth().testTag("sign_dialog_temp_key_button")
+                ) {
+                    Text("1-Tap Sign with Temp Key", maxLines = 1)
+                }
                 if (savedKeystores.isEmpty()) {
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
@@ -466,7 +520,7 @@ fun ApkSignDialog(
                     ) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                "No keystore (.jks / .p12 / .bks) saved yet. Import your signing key in Keystore Manager first.",
+                                "No custom keystore (.jks / .p12 / .bks) saved yet. Use the 1-Tap Temp Key above or open the Vault to generate/import one.",
                                 style = MaterialTheme.typography.bodySmall
                             )
                             TextButton(onClick = onManageKeys) {
@@ -477,10 +531,23 @@ fun ApkSignDialog(
                 } else {
                     Text("Select Keystore:", style = MaterialTheme.typography.labelSmall, color = ext.activePaneBorder)
                     savedKeystores.forEachIndexed { i, ks ->
+                        val isDef = ks.name == defaultKeystoreName
                         FilterChip(
                             selected = selectedIdx == i,
-                            onClick = { selectedIdx = i },
-                            label = { Text(ks.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            onClick = {
+                                selectedIdx = i
+                                if (ks.name == com.example.data.KeystoreManager.TEMP_KEY_FILENAME && password.isEmpty()) {
+                                    password = com.example.data.KeystoreManager.TEMP_KEY_PASSWORD
+                                    alias = com.example.data.KeystoreManager.TEMP_KEY_ALIAS
+                                }
+                            },
+                            label = {
+                                Text(
+                                    if (isDef) "${ks.name} (DEFAULT)" else ks.name,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -507,7 +574,7 @@ fun ApkSignDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
                     Text(
-                        "Writes SHA-256 MANIFEST.MF, CERT.SF, CERT.SIG & CERT.CER. Android 11+ also checks v2/v3 signatures for installing targetSdk 30+ APKs.",
+                        "Zipaligns (4B / 4KB .so) and writes genuine APK Signature Scheme v1 + v2 + v3 SHA-256 blocks for Android 7–17.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -558,11 +625,17 @@ fun FileActionsDialog(
     onShare: () -> Unit,
     onPermissions: () -> Unit,
     onProperties: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onRestoreBak: () -> Unit = {},
+    onSwapBak: () -> Unit = {},
+    onCompareBak: () -> Unit = {}
 ) {
     val ext = LocalDualDexColors.current
     val lower = entry.name.lowercase()
     val isApk = entry.category == FileCategory.APK && !entry.isFromArchive && !entry.isSaf
+    val isBak = !entry.isDirectory && !entry.isFromArchive && !entry.isSaf && FileRepository.isBakFile(entry.name)
+    val hasSiblingBak = !entry.isDirectory && !entry.isFromArchive && !entry.isSaf && !isBak &&
+        runCatching { FileRepository.bakFileFor(java.io.File(entry.path)).exists() }.getOrDefault(false)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -604,11 +677,55 @@ fun FileActionsDialog(
                     }
                 }
 
+                // Smart .bak backup actions (restore original, atomic swap ↔, diff)
+                if (isBak) {
+                    val originalName = entry.name.dropLast(4)
+                    Surface(
+                        color = ext.folderColor.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                            Text(
+                                text = "BACKUP (.bak) → $originalName",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = ext.folderColor,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                            )
+                            DialogActionRow(Icons.Filled.RestoreFromTrash, ext.apkColor, "Restore as $originalName") { onRestoreBak() }
+                            DialogActionRow(Icons.AutoMirrored.Filled.CompareArrows, ext.activePaneBorder, "Swap ↔ ($originalName ⇄ .bak)") { onSwapBak() }
+                            if (FileRepository.isLikelyText(originalName)) {
+                                DialogActionRow(Icons.AutoMirrored.Filled.CompareArrows, ext.codeColor, "Compare with $originalName") { onCompareBak() }
+                            }
+                        }
+                    }
+                } else if (hasSiblingBak) {
+                    Surface(
+                        color = ext.folderColor.copy(alpha = 0.1f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                            Text(
+                                text = "BACKUP FOUND (${entry.name}.bak)",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = ext.folderColor,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                            )
+                            DialogActionRow(Icons.AutoMirrored.Filled.CompareArrows, ext.activePaneBorder, "Swap ↔ with .bak") { onSwapBak() }
+                            DialogActionRow(Icons.Filled.RestoreFromTrash, ext.apkColor, "Restore from .bak") { onRestoreBak() }
+                            if (FileRepository.isLikelyText(entry.name)) {
+                                DialogActionRow(Icons.AutoMirrored.Filled.CompareArrows, ext.codeColor, "Compare with .bak") { onCompareBak() }
+                            }
+                        }
+                    }
+                }
+
                 // Smart context-aware primary actions
                 if (isApk) {
                     DialogActionRow(Icons.Filled.Android, ext.apkColor, "Install APK (System Installer)") { onInstallApk() }
-                    DialogActionRow(Icons.Filled.Code, ext.apkColor, "Dex Editor Plus (classes.dex)") { onInspectApk() }
-                    DialogActionRow(Icons.Filled.Security, ext.codeColor, "Sign APK (Custom Keystore)") { onSignApk() }
+                    DialogActionRow(Icons.Filled.Code, ext.apkColor, "Dex Editor Plus (classes*.dex)") { onInspectApk() }
+                    DialogActionRow(Icons.Filled.Security, ext.codeColor, "Sign APK (v1 + v2 + v3)") { onSignApk() }
                     DialogActionRow(Icons.Filled.FolderZip, ext.archiveColor, "Optimize / Kill Signature") { onOptimizeApk(true) }
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = ext.borderSubtle)
                 }
@@ -778,6 +895,7 @@ fun ToolsMenuDialog(
     onOpenTermux: () -> Unit,
     onOpenLogObserver: () -> Unit,
     onOpenDeviceInfo: () -> Unit,
+    onOpenSecretCodes: () -> Unit = {},
     onOpenInstalledApps: () -> Unit,
     onOpenSearch: () -> Unit,
     onComparePanes: () -> Unit,
@@ -800,12 +918,13 @@ fun ToolsMenuDialog(
                 DialogActionRow(Icons.Filled.Terminal, ext.apkColor, "Termux & Shell Console") { onOpenTermux() }
                 DialogActionRow(Icons.Filled.BugReport, MaterialTheme.colorScheme.error, "Log Observer (Logcat → AI)") { onOpenLogObserver() }
                 DialogActionRow(Icons.Filled.PhoneAndroid, ext.codeColor, "Device Info & Hardware") { onOpenDeviceInfo() }
+                DialogActionRow(Icons.Filled.Dialpad, ext.activePaneBorder, "Secret & Repair Codes (Dialer)") { onOpenSecretCodes() }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = ext.borderSubtle)
                 DialogActionRow(Icons.Filled.RestoreFromTrash, ext.folderColor, "Recycle Bin (.recycle · 7d)") { onOpenRecycleBin() }
                 DialogActionRow(Icons.Filled.Security, ext.folderColor, "Samsung EFS / CSC Inspector") { onOpenSamsungCsc() }
                 DialogActionRow(Icons.Filled.Android, ext.apkColor, "Installed APKs Inspector") { onOpenInstalledApps() }
                 DialogActionRow(Icons.Filled.Code, ext.activePaneBorder, "Smali Studio (Java / Flow Chart)") { onOpenSmaliStudio() }
-                DialogActionRow(Icons.Filled.UploadFile, ext.codeColor, "Remote Storage (WebDAV / SFTP)") { onOpenRemoteStorage() }
+                DialogActionRow(Icons.Filled.UploadFile, ext.codeColor, "Remote (DAV/SFTP/FTP/SMB)") { onOpenRemoteStorage() }
                 DialogActionRow(Icons.Filled.Security, ext.folderColor, "Custom Signature Keys (.jks / .p12)") { onOpenKeystoreManager() }
                 DialogActionRow(Icons.Filled.Search, ext.activePaneBorder, "Global File & Content Search") { onOpenSearch() }
                 DialogActionRow(Icons.AutoMirrored.Filled.CompareArrows, ext.codeColor, "Compare Files (Dual Window Diff)") { onComparePanes() }
@@ -1124,3 +1243,400 @@ private fun BoxWrapCheck(checked: Boolean, onChange: (Boolean) -> Unit, modifier
         Checkbox(checked = checked, onCheckedChange = onChange)
     }
 }
+
+@Composable
+fun DexPickerDialog(
+    apkName: String,
+    dexEntries: List<DexEntrySummary>,
+    preselected: Set<String> = emptySet(),
+    onDismiss: () -> Unit,
+    onOpenSelected: (List<String>) -> Unit
+) {
+    val ext = LocalDualDexColors.current
+    val style = LocalThemeStyle.current
+    val corner = when (style) {
+        ThemeStyle.SAMSUNG_ONEUI9 -> 18.dp
+        ThemeStyle.IPHONE_GLASS -> 14.dp
+        ThemeStyle.DUALDEX -> 10.dp
+        ThemeStyle.MT_MANAGER -> 6.dp
+    }
+    var selectedNames by remember(dexEntries, preselected) {
+        mutableStateOf(
+            if (preselected.isNotEmpty()) preselected.intersect(dexEntries.map { it.name }.toSet())
+            else dexEntries.map { it.name }.toSet()
+        )
+    }
+    val allSelected = dexEntries.isNotEmpty() && selectedNames.size == dexEntries.size
+    val totalSelectedBytes = dexEntries.filter { it.name in selectedNames }.sumOf { it.sizeBytes }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(
+            when (style) {
+                ThemeStyle.SAMSUNG_ONEUI9 -> 26.dp
+                ThemeStyle.IPHONE_GLASS -> 22.dp
+                ThemeStyle.DUALDEX -> 16.dp
+                ThemeStyle.MT_MANAGER -> 10.dp
+            }
+        ),
+        containerColor = when (style) {
+            ThemeStyle.IPHONE_GLASS -> MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+            else -> MaterialTheme.colorScheme.surface
+        },
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Code, null, tint = ext.apkColor, modifier = Modifier.size(22.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Dex Editor Plus · Multi-DEX",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "$apkName • ${dexEntries.size} DEX files (${FileRepository.formatSize(dexEntries.sumOf { it.sizeBytes })})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Select All / Clear + Selection summary bar
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(
+                        alpha = if (style == ThemeStyle.IPHONE_GLASS) 0.65f else 0.9f
+                    ),
+                    shape = RoundedCornerShape(corner),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clickable {
+                                    selectedNames = if (allSelected) emptySet()
+                                    else dexEntries.map { it.name }.toSet()
+                                },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = allSelected,
+                                onCheckedChange = { checked ->
+                                    selectedNames = if (checked) dexEntries.map { it.name }.toSet() else emptySet()
+                                }
+                            )
+                            Text(
+                                text = if (allSelected) "Select All (${dexEntries.size})" else "${selectedNames.size} / ${dexEntries.size} selected",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Text(
+                            text = FileRepository.formatSize(totalSelectedBytes),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont),
+                            color = ext.activePaneBorder
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(if (style == ThemeStyle.MT_MANAGER) 4.dp else 6.dp)
+                ) {
+                    dexEntries.forEach { item ->
+                        val isChecked = item.name in selectedNames
+                        Surface(
+                            color = if (isChecked) ext.activePaneBorder.copy(
+                                alpha = if (style == ThemeStyle.IPHONE_GLASS) 0.16f else 0.11f
+                            ) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(corner),
+                            border = if (isChecked) BorderStroke(1.dp, ext.activePaneBorder.copy(alpha = 0.45f)) else null,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedNames = if (isChecked) selectedNames - item.name else selectedNames + item.name
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        selectedNames = if (checked) selectedNames + item.name else selectedNames - item.name
+                                    }
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.name,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontFamily = JetBrainsMonoFont,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        color = if (isChecked) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = FileRepository.formatSize(item.sizeBytes),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { onOpenSelected(listOf(item.name)) },
+                                    modifier = Modifier.testTag("dex_picker_only_${item.name}")
+                                ) {
+                                    Text(
+                                        text = "Only",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = ext.activePaneBorder
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = selectedNames.isNotEmpty(),
+                onClick = {
+                    val ordered = dexEntries.map { it.name }.filter { it in selectedNames }
+                    onOpenSelected(ordered)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = ext.activePaneBorder),
+                modifier = Modifier.testTag("dex_picker_open_selected_button")
+            ) {
+                Text(
+                    when {
+                        selectedNames.isEmpty() -> "Open"
+                        allSelected -> "Open All (${selectedNames.size})"
+                        selectedNames.size == 1 -> "Open 1 DEX"
+                        else -> "Open (${selectedNames.size})"
+                    }
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+fun ApkSaveChangesDialog(
+    entryName: String,
+    apkName: String,
+    isApk: Boolean,
+    isExiting: Boolean,
+    onDismiss: () -> Unit,
+    onSaveOnly: () -> Unit,
+    onSaveAndSign: () -> Unit,
+    onDiscard: () -> Unit
+) {
+    val ext = LocalDualDexColors.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = if (isApk) Icons.Filled.Android else Icons.Filled.FolderZip,
+                contentDescription = null,
+                tint = ext.apkColor,
+                modifier = Modifier.size(30.dp)
+            )
+        },
+        title = {
+            Text(
+                text = if (isExiting) "Save Changes & Exit?" else "Save Archive Changes",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Update '$entryName' inside '$apkName'.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Surface(
+                    color = ext.activePaneHeader,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (isApk) {
+                            "• Auto-creates/updates single $apkName.bak\n" +
+                                "• 'Save & Sign' signs v1+v2+v3 right now so you can install cleanly without errors"
+                        } else {
+                            "• Auto-creates/updates single $apkName.bak\n" +
+                                "• Repacks updated archive entry cleanly"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (isApk) {
+                    Button(
+                        onClick = onSaveAndSign,
+                        colors = ButtonDefaults.buttonColors(containerColor = ext.apkColor),
+                        modifier = Modifier.fillMaxWidth().testTag("apk_save_and_sign_button")
+                    ) {
+                        Icon(Icons.Filled.Security, null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Save & Sign (v1+v2+v3)", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = onSaveOnly,
+                        modifier = Modifier.fillMaxWidth().testTag("apk_save_only_button")
+                    ) {
+                        Text("Save Only (No Re-Sign)")
+                    }
+                } else {
+                    Button(
+                        onClick = onSaveOnly,
+                        colors = ButtonDefaults.buttonColors(containerColor = ext.activePaneBorder),
+                        modifier = Modifier.fillMaxWidth().testTag("apk_save_only_button")
+                    ) {
+                        Text("Save Changes", fontWeight = FontWeight.Bold)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    if (isExiting) {
+                        TextButton(
+                            onClick = onDiscard,
+                            modifier = Modifier.testTag("apk_discard_button")
+                        ) {
+                            Text("Discard", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("apk_cancel_save_button")
+                    ) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        },
+        dismissButton = null
+    )
+}
+
+@Composable
+fun ApkUpdatedInstallDialog(
+    apkName: String,
+    bakName: String?,
+    signed: Boolean,
+    savedToFallbackCopy: Boolean,
+    onDismiss: () -> Unit,
+    onInstall: () -> Unit,
+    onOpenFolder: (() -> Unit)? = null
+) {
+    val ext = LocalDualDexColors.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.Android,
+                contentDescription = null,
+                tint = ext.apkColor,
+                modifier = Modifier.size(32.dp)
+            )
+        },
+        title = {
+            Text(
+                text = if (signed) "APK Saved & Signed" else "APK Saved",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = if (signed) {
+                        "'$apkName' was updated and signed (v1+v2+v3). Ready to install on your device."
+                    } else {
+                        "'$apkName' was updated without re-signing."
+                    },
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (bakName != null) {
+                    Surface(
+                        color = ext.activePaneHeader,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Backup updated: $bakName",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont),
+                            color = ext.codeColor,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                if (savedToFallbackCopy) {
+                    Text(
+                        text = "Original system partition is read-only — saved modified APK + .bak into DualDex/apks/ so you can install cleanly.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.folderColor
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onInstall,
+                colors = ButtonDefaults.buttonColors(containerColor = ext.apkColor),
+                modifier = Modifier.testTag("apk_updated_install_button")
+            ) {
+                Icon(Icons.Filled.PhoneAndroid, null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    if (com.example.data.SplitApkConverter.isSplitBundle(apkName)) "Install Split Bundle" else "Install APK",
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        dismissButton = {
+            Row {
+                if (onOpenFolder != null) {
+                    TextButton(onClick = onOpenFolder) { Text("Open Folder") }
+                }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        }
+    )
+}
+
+

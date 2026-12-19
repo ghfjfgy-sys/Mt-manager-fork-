@@ -1,10 +1,15 @@
 package com.example.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.system.Os
 import android.webkit.MimeTypeMap
 import com.example.model.FileCategory
@@ -15,6 +20,12 @@ import com.example.model.SortField
 import com.example.model.StorageMount
 import com.example.model.VfsLocation
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -311,6 +322,16 @@ class FileRepository(private val context: Context) {
         )
         mounts.add(
             StorageMount(
+                id = "system_app",
+                label = "System Apps (system/app)",
+                subtitle = "/system/app",
+                location = VfsLocation.Local("/system/app"),
+                totalBytes = File("/system").totalSpace,
+                freeBytes = File("/system").freeSpace
+            )
+        )
+        mounts.add(
+            StorageMount(
                 id = "vendor_ro",
                 label = "Vendor",
                 subtitle = "/vendor",
@@ -497,11 +518,10 @@ class FileRepository(private val context: Context) {
         val dirSeen = linkedMapOf<String, Long>()
         val files = mutableListOf<FileEntry>()
 
-        ZipFile(archivePath).use { zip ->
-            val entries = zip.entries()
-            while (entries.hasMoreElements()) {
-                val e = entries.nextElement()
-                val name = e.name.trimStart('/')
+        if (SevenZipReader.isSevenZip(archivePath)) {
+            val szEntries = SevenZipReader.listEntries(archivePath)
+            for (se in szEntries) {
+                val name = se.name.trimStart('/')
                 if (!name.startsWith(normalizedPrefix) || name == normalizedPrefix) continue
                 val remainder = name.removePrefix(normalizedPrefix)
                 val slashIdx = remainder.indexOf('/')
@@ -509,19 +529,19 @@ class FileRepository(private val context: Context) {
                     val subDirName = remainder.substring(0, slashIdx)
                     val fullDir = "$normalizedPrefix$subDirName/"
                     if (subDirName.isNotEmpty() && fullDir !in dirSeen) {
-                        dirSeen[fullDir] = e.time
+                        dirSeen[fullDir] = se.lastModified
                     }
                 } else {
                     files.add(
                         FileEntry(
-                            id = "zip::$archivePath::$name",
+                            id = "7z::$archivePath::$name",
                             name = remainder,
                             path = name,
-                            isDirectory = false,
-                            sizeBytes = maxOf(0L, e.size),
-                            lastModified = maxOf(0L, e.time),
-                            category = classifyFile(remainder),
-                            permissions = "-r--r--r--",
+                            isDirectory = se.isDirectory,
+                            sizeBytes = se.sizeBytes,
+                            lastModified = se.lastModified,
+                            category = if (se.isDirectory) FileCategory.FOLDER else classifyFile(remainder),
+                            permissions = if (se.isDirectory) "dr-xr-xr-x" else "-r--r--r--",
                             isFromArchive = true,
                             archivePath = archivePath,
                             archiveEntryPath = name,
@@ -530,6 +550,78 @@ class FileRepository(private val context: Context) {
                             isWritable = false
                         )
                     )
+                }
+            }
+        } else if (TarArchiveReader.isTarOrGzip(archivePath)) {
+            val tarEntries = TarArchiveReader.listEntries(archivePath)
+            for (te in tarEntries) {
+                val name = te.name.trimStart('/')
+                if (!name.startsWith(normalizedPrefix) || name == normalizedPrefix) continue
+                val remainder = name.removePrefix(normalizedPrefix)
+                val slashIdx = remainder.indexOf('/')
+                if (slashIdx >= 0) {
+                    val subDirName = remainder.substring(0, slashIdx)
+                    val fullDir = "$normalizedPrefix$subDirName/"
+                    if (subDirName.isNotEmpty() && fullDir !in dirSeen) {
+                        dirSeen[fullDir] = te.modifiedMs
+                    }
+                } else {
+                    files.add(
+                        FileEntry(
+                            id = "tar::$archivePath::$name",
+                            name = remainder,
+                            path = name,
+                            isDirectory = te.isDirectory,
+                            sizeBytes = te.sizeBytes,
+                            lastModified = te.modifiedMs,
+                            category = if (te.isDirectory) FileCategory.FOLDER else classifyFile(remainder),
+                            permissions = if (te.isDirectory) "dr-xr-xr-x" else "-r--r--r--",
+                            octalMode = te.octalMode,
+                            isFromArchive = true,
+                            archivePath = archivePath,
+                            archiveEntryPath = name,
+                            mimeType = guessMimeType(remainder),
+                            isReadable = true,
+                            isWritable = false
+                        )
+                    )
+                }
+            }
+        } else {
+            ZipFile(archivePath).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val e = entries.nextElement()
+                    val name = e.name.trimStart('/')
+                    if (!name.startsWith(normalizedPrefix) || name == normalizedPrefix) continue
+                    val remainder = name.removePrefix(normalizedPrefix)
+                    val slashIdx = remainder.indexOf('/')
+                    if (slashIdx >= 0) {
+                        val subDirName = remainder.substring(0, slashIdx)
+                        val fullDir = "$normalizedPrefix$subDirName/"
+                        if (subDirName.isNotEmpty() && fullDir !in dirSeen) {
+                            dirSeen[fullDir] = e.time
+                        }
+                    } else {
+                        files.add(
+                            FileEntry(
+                                id = "zip::$archivePath::$name",
+                                name = remainder,
+                                path = name,
+                                isDirectory = false,
+                                sizeBytes = maxOf(0L, e.size),
+                                lastModified = maxOf(0L, e.time),
+                                category = classifyFile(remainder),
+                                permissions = "-r--r--r--",
+                                isFromArchive = true,
+                                archivePath = archivePath,
+                                archiveEntryPath = name,
+                                mimeType = guessMimeType(remainder),
+                                isReadable = true,
+                                isWritable = false
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -818,31 +910,67 @@ class FileRepository(private val context: Context) {
         useShizuku: Boolean = true
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
+            if (destLocation is VfsLocation.Saf) {
+                return@runCatching copyOrMoveToSaf(sources, destLocation, move)
+            }
+
             val destLocalDir = when (destLocation) {
                 is VfsLocation.Local -> File(destLocation.path)
-                else -> throw IllegalStateException("Destination must be a local folder")
+                else -> throw IllegalStateException("Destination must be a local folder or mounted SAF folder")
             }
             val destWritable = (destLocalDir.exists() || destLocalDir.mkdirs()) && destLocalDir.canWrite()
             val canUseShizuku = useShizuku && ShizukuManager.isReady()
             val canUseRoot = useRoot && RootShell.findSuBinary() != null
-            if (!destWritable && !canUseShizuku && !canUseRoot) {
-                throw IllegalStateException("Destination folder is read-only: ${destLocalDir.absolutePath}")
+            val mediaStoreRelPath = computeMediaStoreRelativePath(destLocalDir)
+
+            val hasAllFiles = StorageAccessHelper.hasAllFilesAccess()
+            if (!destWritable && !canUseShizuku && !canUseRoot && mediaStoreRelPath == null) {
+                throw IllegalStateException(
+                    if (!hasAllFiles && isInsideInternalStorage(destLocalDir)) {
+                        "Grant 'All Files Access' (Internal Storage permission) to write to ${destLocalDir.name}."
+                    } else {
+                        "Destination folder is read-only: ${destLocalDir.absolutePath}. Enable All Files Access, Shizuku, or Root."
+                    }
+                )
             }
 
             var processed = 0
+            val copiedPaths = mutableListOf<String>()
             for (src in sources) {
                 when {
                     src.isFromArchive && src.archivePath != null && src.archiveEntryPath != null -> {
-                        if (!destWritable) throw IllegalStateException("Destination must be writable to extract")
+                        if (!destWritable) {
+                            throw IllegalStateException(
+                                if (!hasAllFiles && isInsideInternalStorage(destLocalDir)) {
+                                    "Grant 'All Files Access' to extract into ${destLocalDir.name}"
+                                } else {
+                                    "Destination ${destLocalDir.name} is read-only. Enable Shizuku/Root or pick a writable folder."
+                                }
+                            )
+                        }
                         extractArchiveEntry(src.archivePath, src.archiveEntryPath, destLocalDir)
                         processed++
                     }
                     src.isSaf && src.safUriString != null -> {
-                        if (!destWritable) throw IllegalStateException("Destination must be writable to import")
-                        val dst = uniqueFile(destLocalDir, src.name)
-                        context.contentResolver.openInputStream(Uri.parse(src.safUriString))?.use { input ->
-                            FileOutputStream(dst).use { output -> input.copyTo(output) }
-                        } ?: throw IllegalStateException("Cannot read SAF source: ${src.name}")
+                        if (destWritable) {
+                            val dst = uniqueFile(destLocalDir, src.name)
+                            context.contentResolver.openInputStream(Uri.parse(src.safUriString))?.use { input ->
+                                FileOutputStream(dst).use { output -> input.copyTo(output) }
+                            } ?: throw IllegalStateException("Cannot read SAF source: ${src.name}")
+                            copiedPaths.add(dst.absolutePath)
+                        } else if (mediaStoreRelPath != null) {
+                            context.contentResolver.openInputStream(Uri.parse(src.safUriString))?.use { input ->
+                                writeStreamViaMediaStore(src.name, mediaStoreRelPath, input)
+                            } ?: throw IllegalStateException("Cannot read SAF source: ${src.name}")
+                        } else {
+                            throw IllegalStateException(
+                                if (!hasAllFiles && isInsideInternalStorage(destLocalDir)) {
+                                    "Grant 'All Files Access' to import into ${destLocalDir.name}"
+                                } else {
+                                    "Destination ${destLocalDir.name} is read-only."
+                                }
+                            )
+                        }
                         if (move) {
                             DocumentsContract.deleteDocument(context.contentResolver, Uri.parse(src.safUriString))
                         }
@@ -850,29 +978,40 @@ class FileRepository(private val context: Context) {
                     }
                     else -> {
                         val srcFile = File(src.path)
-                        val target = uniqueFile(destLocalDir, srcFile.name)
+                        val srcParentCanon = runCatching { srcFile.parentFile?.canonicalPath }.getOrNull()
+                        val destCanon = runCatching { destLocalDir.canonicalPath }.getOrNull()
                         if (srcFile.absolutePath == destLocalDir.absolutePath) {
                             throw IllegalStateException("Cannot copy/move folder into itself")
                         }
+                        if (move && srcParentCanon != null && srcParentCanon == destCanon) {
+                            throw IllegalStateException("'${src.name}' is already in ${destLocalDir.name}")
+                        }
+                        val target = uniqueFile(destLocalDir, srcFile.name)
+                        var lastError: String? = null
                         val normalOk = if (destWritable && srcFile.exists() && srcFile.canRead()) {
                             runCatching {
                                 if (move) {
                                     if (!srcFile.renameTo(target)) {
                                         srcFile.copyRecursively(target, overwrite = false)
+                                        verifyCopied(srcFile, target)
                                         makeWritableRecursively(srcFile)
                                         if (!srcFile.deleteRecursively()) {
-                                            throw IllegalStateException("Copied but failed to remove original ${src.name}")
+                                            throw IllegalStateException("Copied safely to ${target.name}, but original '${src.name}' is read-only and could not be removed")
                                         }
                                     }
                                 } else {
                                     srcFile.copyRecursively(target, overwrite = false)
+                                    verifyCopied(srcFile, target)
                                 }
                                 true
+                            }.onFailure {
+                                lastError = it.message
                             }.getOrDefault(false)
                         } else {
                             false
                         }
                         if (normalOk) {
+                            copiedPaths.add(target.absolutePath)
                             processed++
                         } else {
                             var done = false
@@ -883,28 +1022,214 @@ class FileRepository(private val context: Context) {
                                     ShizukuManager.copy(src.path, target.absolutePath)
                                 }
                                 if (shzOp.isSuccess) {
+                                    copiedPaths.add(target.absolutePath)
+                                    processed++
+                                    done = true
+                                } else {
+                                    lastError = shzOp.exceptionOrNull()?.message ?: lastError
+                                }
+                            }
+                            if (!done && canUseRoot) {
+                                val rootOp = if (move) {
+                                    RootShell.rename(src.path, target.absolutePath)
+                                } else {
+                                    RootShell.copy(src.path, target.absolutePath)
+                                }
+                                if (rootOp.isSuccess) {
+                                    copiedPaths.add(target.absolutePath)
+                                    processed++
+                                    done = true
+                                } else {
+                                    lastError = rootOp.exceptionOrNull()?.message ?: lastError
+                                }
+                            }
+                            if (!done && mediaStoreRelPath != null && srcFile.isFile && srcFile.canRead() && !move) {
+                                val msOk = runCatching {
+                                    FileInputStream(srcFile).use { input ->
+                                        writeStreamViaMediaStore(srcFile.name, mediaStoreRelPath, input)
+                                    }
+                                    true
+                                }.onFailure { lastError = it.message }.getOrDefault(false)
+                                if (msOk) {
+                                    copiedPaths.add(File(destLocalDir, srcFile.name).absolutePath)
                                     processed++
                                     done = true
                                 }
                             }
                             if (!done) {
-                                if (canUseRoot) {
-                                    val rootOp = if (move) {
-                                        RootShell.rename(src.path, target.absolutePath)
-                                    } else {
-                                        RootShell.copy(src.path, target.absolutePath)
-                                    }
-                                    rootOp.getOrThrow()
-                                    processed++
-                                } else {
-                                    throw IllegalStateException("Permission denied transferring '${src.name}'")
+                                val hint = when {
+                                    !hasAllFiles && isInsideInternalStorage(destLocalDir) ->
+                                        "Grant 'All Files Access' (Internal Storage permission) first."
+                                    !srcFile.canRead() ->
+                                        "Source '${src.name}' is protected (SELinux/root) — enable Root (su) or Shizuku."
+                                    else ->
+                                        lastError ?: "Permission denied writing to ${destLocalDir.name}"
                                 }
+                                throw IllegalStateException(hint)
                             }
                         }
                     }
                 }
             }
+            if (copiedPaths.isNotEmpty()) {
+                runCatching {
+                    MediaScannerConnection.scanFile(context, copiedPaths.toTypedArray(), null, null)
+                }
+            }
             processed
+        }
+    }
+
+    private fun verifyCopied(src: File, dst: File) {
+        if (!dst.exists()) {
+            throw IllegalStateException("Copy verification failed: ${dst.name} was not created")
+        }
+        if (src.isFile && dst.length() != src.length()) {
+            dst.delete()
+            throw IllegalStateException("Copy incomplete for ${src.name} (${dst.length()}/${src.length()} bytes)")
+        }
+    }
+
+    private fun isInsideInternalStorage(dir: File): Boolean {
+        val extRoot = Environment.getExternalStorageDirectory()?.absolutePath?.trimEnd('/') ?: return false
+        val norm = dir.absolutePath.trimEnd('/')
+        return norm == extRoot || norm.startsWith("$extRoot/")
+    }
+
+    private fun copyOrMoveToSaf(
+        sources: List<FileEntry>,
+        destSaf: VfsLocation.Saf,
+        move: Boolean
+    ): Int {
+        val parentUri = Uri.parse(destSaf.currentDocUriString)
+        var count = 0
+        for (src in sources) {
+            when {
+                src.isSaf && src.safUriString != null -> {
+                    val mime = if (src.isDirectory) DocumentsContract.Document.MIME_TYPE_DIR else guessMimeType(src.name)
+                    val newUri = DocumentsContract.createDocument(context.contentResolver, parentUri, mime, src.name)
+                        ?: throw IllegalStateException("Cannot create ${src.name} in SAF folder")
+                    if (!src.isDirectory) {
+                        context.contentResolver.openInputStream(Uri.parse(src.safUriString))?.use { input ->
+                            context.contentResolver.openOutputStream(newUri, "w")?.use { output ->
+                                input.copyTo(output)
+                            }
+                        } ?: throw IllegalStateException("Cannot read ${src.name}")
+                    }
+                    if (move) {
+                        DocumentsContract.deleteDocument(context.contentResolver, Uri.parse(src.safUriString))
+                    }
+                    count++
+                }
+                src.isFromArchive && src.archivePath != null && src.archiveEntryPath != null -> {
+                    ZipFile(src.archivePath).use { zf ->
+                        val ze = zf.getEntry(src.archiveEntryPath)
+                            ?: throw IllegalStateException("Entry not found in archive: ${src.name}")
+                        if (!ze.isDirectory) {
+                            val newUri = DocumentsContract.createDocument(
+                                context.contentResolver,
+                                parentUri,
+                                guessMimeType(src.name),
+                                src.name
+                            ) ?: throw IllegalStateException("Cannot create ${src.name} in SAF folder")
+                            zf.getInputStream(ze).use { input ->
+                                context.contentResolver.openOutputStream(newUri, "w")?.use { output ->
+                                    input.copyTo(output)
+                                }
+                            }
+                        }
+                    }
+                    count++
+                }
+                else -> {
+                    val srcFile = File(src.path)
+                    if (!srcFile.exists()) throw IllegalStateException("Source missing: ${src.name}")
+                    copyLocalToSafRecursive(srcFile, parentUri)
+                    if (move) {
+                        makeWritableRecursively(srcFile)
+                        srcFile.deleteRecursively()
+                    }
+                    count++
+                }
+            }
+        }
+        return count
+    }
+
+    private fun copyLocalToSafRecursive(srcFile: File, parentDocUri: Uri) {
+        if (srcFile.isDirectory) {
+            val dirUri = DocumentsContract.createDocument(
+                context.contentResolver,
+                parentDocUri,
+                DocumentsContract.Document.MIME_TYPE_DIR,
+                srcFile.name
+            ) ?: throw IllegalStateException("Cannot create SAF folder: ${srcFile.name}")
+            srcFile.listFiles()?.forEach { child ->
+                copyLocalToSafRecursive(child, dirUri)
+            }
+        } else {
+            val fileUri = DocumentsContract.createDocument(
+                context.contentResolver,
+                parentDocUri,
+                guessMimeType(srcFile.name),
+                srcFile.name
+            ) ?: throw IllegalStateException("Cannot create SAF file: ${srcFile.name}")
+            FileInputStream(srcFile).use { input ->
+                context.contentResolver.openOutputStream(fileUri, "w")?.use { output ->
+                    input.copyTo(output)
+                } ?: throw IllegalStateException("Cannot open SAF output stream for ${srcFile.name}")
+            }
+        }
+    }
+
+    private fun computeMediaStoreRelativePath(destDir: File): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val extRoot = Environment.getExternalStorageDirectory()?.absolutePath?.trimEnd('/') ?: return null
+        val norm = destDir.absolutePath.trimEnd('/')
+        if (!norm.startsWith("$extRoot/")) return null
+        val rel = norm.removePrefix("$extRoot/")
+        val top = rel.substringBefore('/')
+        return if (top == Environment.DIRECTORY_DOWNLOADS || top == Environment.DIRECTORY_DOCUMENTS) {
+            "${rel.trimEnd('/')}/"
+        } else {
+            null
+        }
+    }
+
+    private fun writeStreamViaMediaStore(
+        fileName: String,
+        relativePath: String,
+        input: java.io.InputStream
+    ): Uri {
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            relativePath.startsWith(Environment.DIRECTORY_DOWNLOADS)
+        ) {
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Files.getContentUri("external")
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, guessMimeType(fileName))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+        }
+        val uri = context.contentResolver.insert(collection, values)
+            ?: throw IllegalStateException("MediaStore rejected write to $relativePath")
+        try {
+            context.contentResolver.openOutputStream(uri, "w")?.use { output ->
+                input.copyTo(output)
+            } ?: throw IllegalStateException("Cannot open MediaStore stream for $fileName")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                context.contentResolver.update(uri, done, null, null)
+            }
+            return uri
+        } catch (t: Throwable) {
+            runCatching { context.contentResolver.delete(uri, null, null) }
+            throw t
         }
     }
 
@@ -994,6 +1319,12 @@ class FileRepository(private val context: Context) {
     suspend fun extractFullArchive(archivePath: String, destDir: File): Result<Int> =
         withContext(Dispatchers.IO) {
             runCatching {
+                if (SevenZipReader.isSevenZip(archivePath)) {
+                    return@runCatching SevenZipReader.extractAll(archivePath, destDir)
+                }
+                if (TarArchiveReader.isTarOrGzip(archivePath)) {
+                    return@runCatching TarArchiveReader.extractAll(archivePath, destDir)
+                }
                 val canonicalDest = destDir.canonicalPath + File.separator
                 var count = 0
                 ZipFile(archivePath).use { zip ->
@@ -1021,6 +1352,14 @@ class FileRepository(private val context: Context) {
         }
 
     private fun extractArchiveEntry(archivePath: String, entryPath: String, destDir: File) {
+        if (SevenZipReader.isSevenZip(archivePath)) {
+            SevenZipReader.extractEntry(archivePath, entryPath, destDir)
+            return
+        }
+        if (TarArchiveReader.isTarOrGzip(archivePath)) {
+            TarArchiveReader.extractEntry(archivePath, entryPath, destDir)
+            return
+        }
         val canonicalDest = destDir.canonicalPath + File.separator
         ZipFile(archivePath).use { zip ->
             val isDirPrefix = entryPath.endsWith("/")
@@ -1145,6 +1484,7 @@ class FileRepository(private val context: Context) {
             } else {
                 val file = File(path)
                 try {
+                    ensureSingleBakBackup(file)
                     file.writeBytes(bytes)
                 } catch (e: Exception) {
                     var written = false
@@ -1231,6 +1571,7 @@ class FileRepository(private val context: Context) {
         runCatching {
             val file = File(path)
             try {
+                ensureSingleBakBackup(file)
                 RandomAccessFile(file, "rw").use { raf ->
                     patches.forEach { (offset, value) ->
                         if (offset in 0 until raf.length()) {
@@ -1331,6 +1672,474 @@ class FileRepository(private val context: Context) {
             )
         }
 
+    fun searchStreaming(
+        roots: List<VfsLocation>,
+        query: String,
+        searchContent: Boolean,
+        useRegex: Boolean,
+        caseSensitive: Boolean,
+        includeArchives: Boolean,
+        includeDeepBinary: Boolean = true,
+        shellBackend: ShellBackend? = null,
+        maxResults: Int = 500
+    ): Flow<List<SearchResultItem>> = flow {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            emit(emptyList())
+            return@flow
+        }
+        val regex = if (useRegex) {
+            val opts: Set<RegexOption> = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
+            Regex(trimmed, opts)
+        } else {
+            null
+        }
+        val needle = if (caseSensitive) trimmed else trimmed.lowercase(Locale.ROOT)
+        val matcher: (String) -> Boolean = { text ->
+            if (regex != null) {
+                regex.containsMatchIn(text)
+            } else {
+                (if (caseSensitive) text else text.lowercase(Locale.ROOT)).contains(needle)
+            }
+        }
+
+        val results = ArrayList<SearchResultItem>(96)
+        val seenKeys = HashSet<String>(256)
+        val visitedDirs = HashSet<String>(256)
+        var lastEmitMs = System.currentTimeMillis()
+        var lastEmittedSize = 0
+
+        suspend fun maybeEmit(force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            if (force || (results.size - lastEmittedSize >= 5) || (now - lastEmitMs >= 65L && results.size != lastEmittedSize)) {
+                emit(results.toList())
+                lastEmitMs = now
+                lastEmittedSize = results.size
+            }
+        }
+
+        fun addHit(item: SearchResultItem): Boolean {
+            val key = if (item.isInsideArchive) {
+                "arc::${item.archivePath}::${item.archiveEntryPath ?: item.path}::${item.matchKind}::${item.matchLine ?: -1}::${item.matchPreview ?: ""}"
+            } else {
+                "fs::${item.path}::${item.matchKind}::${item.matchLine ?: -1}::${item.matchPreview ?: ""}"
+            }
+            if (!seenKeys.add(key)) return false
+            results.add(item)
+            return true
+        }
+
+        fun looksTextFile(file: File): Boolean {
+            if (isLikelyText(file.name)) return true
+            if (file.length() <= 0L || file.length() > 512L * 1024L) return false
+            return runCatching {
+                file.inputStream().use { ins ->
+                    val probe = ByteArray(256)
+                    val read = ins.read(probe)
+                    if (read <= 0) return@runCatching false
+                    var ctrl = 0
+                    for (i in 0 until read) {
+                        val b = probe[i].toInt() and 0xFF
+                        if (b == 0) return@runCatching false
+                        if (b < 9 || (b in 14..31)) ctrl++
+                    }
+                    ctrl <= read / 10
+                }
+            }.getOrDefault(false)
+        }
+
+        fun scanDexBytes(
+            bytes: ByteArray,
+            displayName: String,
+            fullPath: String,
+            parentPath: String,
+            isArchiveEntry: Boolean,
+            archiveFilePath: String?,
+            entryPath: String?
+        ) {
+            runCatching {
+                val strings = DexToolkit.extractStrings(bytes, limit = 8000)
+                var dexHits = 0
+                for (s in strings) {
+                    if (results.size >= maxResults || dexHits >= 8) break
+                    if (matcher(s.value)) {
+                        dexHits++
+                        addHit(
+                            SearchResultItem(
+                                name = displayName,
+                                path = fullPath,
+                                parentPath = parentPath,
+                                isDirectory = false,
+                                sizeBytes = bytes.size.toLong(),
+                                matchLine = s.index + 1,
+                                matchPreview = s.value.take(140),
+                                isInsideArchive = isArchiveEntry,
+                                archivePath = archiveFilePath,
+                                archiveEntryPath = entryPath,
+                                matchKind = "DEX"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        fun scanAxmlOrArscBytes(
+            bytes: ByteArray,
+            displayName: String,
+            fullPath: String,
+            parentPath: String,
+            isArchiveEntry: Boolean,
+            archiveFilePath: String?,
+            entryPath: String?
+        ) {
+            if (AxmlCodec.isBinaryXml(bytes)) {
+                runCatching {
+                    val xml = AxmlCodec.parse(bytes).getOrNull()?.decodedXml ?: return@runCatching
+                    var hits = 0
+                    xml.lineSequence().forEachIndexed { idx, line ->
+                        if (results.size >= maxResults || hits >= 5) return@forEachIndexed
+                        if (matcher(line)) {
+                            hits++
+                            addHit(
+                                SearchResultItem(
+                                    name = displayName,
+                                    path = fullPath,
+                                    parentPath = parentPath,
+                                    isDirectory = false,
+                                    sizeBytes = bytes.size.toLong(),
+                                    matchLine = idx + 1,
+                                    matchPreview = line.trim().take(140),
+                                    isInsideArchive = isArchiveEntry,
+                                    archivePath = archiveFilePath,
+                                    archiveEntryPath = entryPath,
+                                    matchKind = "AXML"
+                                )
+                            )
+                        }
+                    }
+                }
+                return
+            }
+            if (displayName.endsWith(".arsc", ignoreCase = true) && bytes.size <= 8 * 1024 * 1024) {
+                runCatching {
+                    val doc = ArscCodec.parse(bytes).getOrNull() ?: return@runCatching
+                    var hits = 0
+                    doc.globalPool.strings.forEachIndexed { idx, str ->
+                        if (results.size >= maxResults || hits >= 8) return@forEachIndexed
+                        if (matcher(str)) {
+                            hits++
+                            addHit(
+                                SearchResultItem(
+                                    name = displayName,
+                                    path = fullPath,
+                                    parentPath = parentPath,
+                                    isDirectory = false,
+                                    sizeBytes = bytes.size.toLong(),
+                                    matchLine = idx + 1,
+                                    matchPreview = str.take(140),
+                                    isInsideArchive = isArchiveEntry,
+                                    archivePath = archiveFilePath,
+                                    archiveEntryPath = entryPath,
+                                    matchKind = "ARSC"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        fun scanArchiveEntries(archiveFile: File) {
+            val lower = archiveFile.name.lowercase(Locale.ROOT)
+            when {
+                isArchive(archiveFile.name) && !TarArchiveReader.isTarOrGzip(lower) && !SevenZipReader.isSevenZip(lower) && archiveFile.length() < 80L * 1024L * 1024L -> {
+                    runCatching {
+                        ZipFile(archiveFile).use { zip ->
+                            val entries = zip.entries()
+                            while (entries.hasMoreElements() && results.size < maxResults) {
+                                val e = entries.nextElement()
+                                val entryName = e.name
+                                val base = entryName.trimEnd('/').substringAfterLast('/')
+                                if (base.isEmpty()) continue
+                                if (matcher(entryName)) {
+                                    addHit(
+                                        SearchResultItem(
+                                            name = base,
+                                            path = entryName,
+                                            parentPath = archiveFile.absolutePath,
+                                            isDirectory = e.isDirectory,
+                                            sizeBytes = maxOf(0L, e.size),
+                                            isInsideArchive = true,
+                                            archivePath = archiveFile.absolutePath,
+                                            archiveEntryPath = entryName,
+                                            matchKind = "ARCHIVE"
+                                        )
+                                    )
+                                }
+                                if (e.isDirectory || results.size >= maxResults) continue
+                                val eLower = base.lowercase(Locale.ROOT)
+                                if (searchContent && isLikelyText(base) && e.size in 1L..(512L * 1024L)) {
+                                    runCatching {
+                                        zip.getInputStream(e).use { ins ->
+                                            val first = ByteArray(minOf(e.size.toInt().coerceAtLeast(1), 512 * 1024))
+                                            val totalRead = ins.readNBytesCompat(first)
+                                            val slice = if (totalRead < first.size) first.copyOf(totalRead) else first
+                                            if (AxmlCodec.isBinaryXml(slice)) {
+                                                if (includeDeepBinary) {
+                                                    scanAxmlOrArscBytes(slice, base, entryName, archiveFile.absolutePath, true, archiveFile.absolutePath, entryName)
+                                                }
+                                            } else {
+                                                val text = String(slice, Charsets.UTF_8)
+                                                var hits = 0
+                                                text.lineSequence().forEachIndexed { idx, line ->
+                                                    if (results.size >= maxResults || hits >= 3) return@forEachIndexed
+                                                    if (matcher(line)) {
+                                                        hits++
+                                                        addHit(
+                                                            SearchResultItem(
+                                                                name = base,
+                                                                path = entryName,
+                                                                parentPath = archiveFile.absolutePath,
+                                                                isDirectory = false,
+                                                                sizeBytes = maxOf(0L, e.size),
+                                                                matchLine = idx + 1,
+                                                                matchPreview = line.trim().take(140),
+                                                                isInsideArchive = true,
+                                                                archivePath = archiveFile.absolutePath,
+                                                                archiveEntryPath = entryName,
+                                                                matchKind = "CONTENT"
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if (includeDeepBinary && eLower.endsWith(".dex") && e.size in 112L..(14L * 1024L * 1024L)) {
+                                    runCatching {
+                                        zip.getInputStream(e).use { ins ->
+                                            val bytes = ins.readBytes()
+                                            scanDexBytes(bytes, base, entryName, archiveFile.absolutePath, true, archiveFile.absolutePath, entryName)
+                                        }
+                                    }
+                                } else if (includeDeepBinary && (eLower == "resources.arsc" || eLower.endsWith(".xml")) && e.size in 8L..(8L * 1024L * 1024L)) {
+                                    runCatching {
+                                        zip.getInputStream(e).use { ins ->
+                                            val bytes = ins.readBytes()
+                                            scanAxmlOrArscBytes(bytes, base, entryName, archiveFile.absolutePath, true, archiveFile.absolutePath, entryName)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                TarArchiveReader.isTarOrGzip(lower) && archiveFile.length() < 64L * 1024L * 1024L -> {
+                    runCatching {
+                        TarArchiveReader.listEntries(archiveFile.absolutePath).forEach { e ->
+                            if (results.size >= maxResults) return@forEach
+                            val base = e.name.trimEnd('/').substringAfterLast('/')
+                            if (base.isNotEmpty() && matcher(e.name)) {
+                                addHit(
+                                    SearchResultItem(
+                                        name = base,
+                                        path = e.name,
+                                        parentPath = archiveFile.absolutePath,
+                                        isDirectory = e.isDirectory,
+                                        sizeBytes = maxOf(0L, e.sizeBytes),
+                                        isInsideArchive = true,
+                                        archivePath = archiveFile.absolutePath,
+                                        archiveEntryPath = e.name,
+                                        matchKind = "ARCHIVE"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                SevenZipReader.isSevenZip(lower) && archiveFile.length() < 64L * 1024L * 1024L -> {
+                    runCatching {
+                        SevenZipReader.listEntries(archiveFile.absolutePath).forEach { e ->
+                            if (results.size >= maxResults) return@forEach
+                            val base = e.name.trimEnd('/').substringAfterLast('/')
+                            if (base.isNotEmpty() && matcher(e.name)) {
+                                addHit(
+                                    SearchResultItem(
+                                        name = base,
+                                        path = e.name,
+                                        parentPath = archiveFile.absolutePath,
+                                        isDirectory = e.isDirectory,
+                                        sizeBytes = maxOf(0L, e.sizeBytes),
+                                        isInsideArchive = true,
+                                        archivePath = archiveFile.absolutePath,
+                                        archiveEntryPath = e.name,
+                                        matchKind = "ARCHIVE"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val maxDepth = 12
+        var scannedCount = 0
+
+        for (rootLocation in roots.distinct()) {
+            currentCoroutineContext().ensureActive()
+            if (results.size >= maxResults) break
+
+            when (rootLocation) {
+                is VfsLocation.Local -> {
+                    val root = File(rootLocation.path)
+                    if (!root.exists() && shellBackend == null) continue
+                    val queue = ArrayDeque<Pair<File, Int>>()
+                    queue.add(root to 0)
+                    visitedDirs.add(runCatching { root.canonicalPath }.getOrDefault(root.absolutePath))
+
+                    while (queue.isNotEmpty() && results.size < maxResults) {
+                        currentCoroutineContext().ensureActive()
+                        val (dir, depth) = queue.removeFirst()
+                        val children = runCatching { dir.listFiles() }.getOrNull()
+                        if (children == null) {
+                            // Try root / Shizuku find for restricted directories
+                            if (depth == 0 && shellBackend != null && shellBackend != ShellBackend.LOCAL_SH && !useRegex) {
+                                val escaped = dir.absolutePath.replace("'", "'\\''")
+                                val pattern = "*${trimmed.replace("'", "").replace("\"", "")}*"
+                                val flag = if (caseSensitive) "-name" else "-iname"
+                                val cmd = "find '$escaped' -maxdepth 4 $flag '$pattern' 2>/dev/null | head -n 120"
+                                val out = runCatching {
+                                    TermuxHelper.runCommand(
+                                        command = cmd,
+                                        workingDir = dir.absolutePath,
+                                        backend = shellBackend,
+                                        timeoutSec = 5L
+                                    )
+                                }.getOrNull()
+                                out?.stdout?.lineSequence()?.forEach { line ->
+                                    val p = line.trim()
+                                    if (p.isNotEmpty() && p != dir.absolutePath && results.size < maxResults) {
+                                        val fName = p.substringAfterLast('/')
+                                        val parent = p.substringBeforeLast('/', dir.absolutePath)
+                                        addHit(
+                                            SearchResultItem(
+                                                name = fName,
+                                                path = p,
+                                                parentPath = parent,
+                                                isDirectory = false,
+                                                sizeBytes = 0L,
+                                                matchKind = "NAME"
+                                            )
+                                        )
+                                    }
+                                }
+                                maybeEmit(force = true)
+                            }
+                            continue
+                        }
+                        for (f in children) {
+                            if (results.size >= maxResults) break
+                            if (++scannedCount % 48 == 0) {
+                                currentCoroutineContext().ensureActive()
+                                maybeEmit(force = false)
+                            }
+                            val name = f.name
+                            val isDir = f.isDirectory
+                            if (isDir && (name == ".recycle" || name == ".thumbnails")) continue
+
+                            if (matcher(name)) {
+                                addHit(
+                                    SearchResultItem(
+                                        name = name,
+                                        path = f.absolutePath,
+                                        parentPath = f.parent ?: root.absolutePath,
+                                        isDirectory = isDir,
+                                        sizeBytes = if (isDir) 0L else f.length(),
+                                        matchKind = "NAME"
+                                    )
+                                )
+                            }
+
+                            if (isDir) {
+                                if (depth < maxDepth) {
+                                    val canon = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                                    if (visitedDirs.add(canon)) {
+                                        queue.add(f to (depth + 1))
+                                    }
+                                }
+                            } else {
+                                val fLen = f.length()
+                                val lower = name.lowercase(Locale.ROOT)
+                                if (searchContent && fLen in 1L..(2L * 1024L * 1024L) && looksTextFile(f)) {
+                                    runCatching {
+                                        f.bufferedReader().useLines { seq ->
+                                            var idx = 0
+                                            var lineHits = 0
+                                            for (line in seq) {
+                                                idx++
+                                                if (idx > 10_000 || lineHits >= 5 || results.size >= maxResults) break
+                                                if (matcher(line)) {
+                                                    lineHits++
+                                                    addHit(
+                                                        SearchResultItem(
+                                                            name = name,
+                                                            path = f.absolutePath,
+                                                            parentPath = f.parent ?: root.absolutePath,
+                                                            isDirectory = false,
+                                                            sizeBytes = fLen,
+                                                            matchLine = idx,
+                                                            matchPreview = line.trim().take(140),
+                                                            matchKind = "CONTENT"
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if (includeDeepBinary && lower.endsWith(".dex") && fLen in 112L..(16L * 1024L * 1024L)) {
+                                    runCatching {
+                                        scanDexBytes(f.readBytes(), name, f.absolutePath, f.parent ?: root.absolutePath, false, null, null)
+                                    }
+                                } else if (includeDeepBinary && (lower.endsWith(".xml") || lower == "resources.arsc") && fLen in 8L..(8L * 1024L * 1024L)) {
+                                    runCatching {
+                                        scanAxmlOrArscBytes(f.readBytes(), name, f.absolutePath, f.parent ?: root.absolutePath, false, null, null)
+                                    }
+                                }
+
+                                if (includeArchives && results.size < maxResults) {
+                                    if (isArchive(lower) || TarArchiveReader.isTarOrGzip(lower) || SevenZipReader.isSevenZip(lower)) {
+                                        scanArchiveEntries(f)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                is VfsLocation.Archive -> {
+                    val archFile = File(rootLocation.archivePath)
+                    if (archFile.exists()) {
+                        scanArchiveEntries(archFile)
+                    }
+                }
+                is VfsLocation.Saf -> Unit
+            }
+            maybeEmit(force = true)
+        }
+        emit(results.toList())
+    }.flowOn(Dispatchers.IO)
+
+    private fun java.io.InputStream.readNBytesCompat(dest: ByteArray): Int {
+        var total = 0
+        while (total < dest.size) {
+            val r = read(dest, total, dest.size - total)
+            if (r < 0) break
+            total += r
+        }
+        return total
+    }
+
     suspend fun search(
         rootLocation: VfsLocation,
         query: String,
@@ -1340,114 +2149,17 @@ class FileRepository(private val context: Context) {
         includeArchives: Boolean
     ): Result<List<SearchResultItem>> = withContext(Dispatchers.IO) {
         runCatching {
-            val trimmed = query.trim()
-            if (trimmed.isEmpty()) return@runCatching emptyList()
-            val regex = if (useRegex) {
-                val opts: Set<RegexOption> = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
-                Regex(trimmed, opts)
-            } else {
-                null
-            }
-            val needle = if (caseSensitive) trimmed else trimmed.lowercase()
-            val matcher: (String) -> Boolean = { text ->
-                if (regex != null) {
-                    regex.containsMatchIn(text)
-                } else {
-                    (if (caseSensitive) text else text.lowercase()).contains(needle)
-                }
-            }
-
-            val results = mutableListOf<SearchResultItem>()
-            val maxResults = 150
-
-            if (rootLocation is VfsLocation.Local) {
-                val root = File(rootLocation.path)
-                root.walkTopDown().maxDepth(8).forEach { f ->
-                    if (results.size >= maxResults) return@forEach
-                    if (f == root) return@forEach
-                    if (matcher(f.name)) {
-                        results.add(
-                            SearchResultItem(
-                                name = f.name,
-                                path = f.absolutePath,
-                                parentPath = f.parent ?: root.absolutePath,
-                                isDirectory = f.isDirectory,
-                                sizeBytes = if (f.isDirectory) 0L else f.length()
-                            )
-                        )
-                    } else if (searchContent && f.isFile && f.length() < 256 * 1024 && isLikelyText(f.name)) {
-                        runCatching {
-                            f.useLines { seq ->
-                                seq.forEachIndexed { idx, line ->
-                                    if (results.size < maxResults && matcher(line)) {
-                                        results.add(
-                                            SearchResultItem(
-                                                name = f.name,
-                                                path = f.absolutePath,
-                                                parentPath = f.parent ?: root.absolutePath,
-                                                isDirectory = false,
-                                                sizeBytes = f.length(),
-                                                matchLine = idx + 1,
-                                                matchPreview = line.trim().take(110)
-                                            )
-                                        )
-                                        return@useLines
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (includeArchives && f.isFile && isArchive(f.name) && f.length() < 30 * 1024 * 1024) {
-                        runCatching {
-                            ZipFile(f).use { zip ->
-                                val entries = zip.entries()
-                                while (entries.hasMoreElements() && results.size < maxResults) {
-                                    val e = entries.nextElement()
-                                    val base = e.name.trimEnd('/').substringAfterLast('/')
-                                    if (matcher(base)) {
-                                        results.add(
-                                            SearchResultItem(
-                                                name = base,
-                                                path = e.name,
-                                                parentPath = f.absolutePath,
-                                                isDirectory = e.isDirectory,
-                                                sizeBytes = maxOf(0L, e.size),
-                                                isInsideArchive = true,
-                                                archivePath = f.absolutePath,
-                                                archiveEntryPath = e.name
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if (rootLocation is VfsLocation.Archive) {
-                ZipFile(rootLocation.archivePath).use { zip ->
-                    val entries = zip.entries()
-                    while (entries.hasMoreElements() && results.size < maxResults) {
-                        val e = entries.nextElement()
-                        val base = e.name.trimEnd('/').substringAfterLast('/')
-                        if (matcher(base)) {
-                            results.add(
-                                SearchResultItem(
-                                    name = base,
-                                    path = e.name,
-                                    parentPath = rootLocation.archivePath,
-                                    isDirectory = e.isDirectory,
-                                    sizeBytes = maxOf(0L, e.size),
-                                    isInsideArchive = true,
-                                    archivePath = rootLocation.archivePath,
-                                    archiveEntryPath = e.name
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-            results
+            searchStreaming(
+                roots = listOf(rootLocation),
+                query = query,
+                searchContent = searchContent,
+                useRegex = useRegex,
+                caseSensitive = caseSensitive,
+                includeArchives = includeArchives,
+                includeDeepBinary = false,
+                shellBackend = null,
+                maxResults = 150
+            ).lastOrNull() ?: emptyList()
         }
     }
 
@@ -1499,6 +2211,71 @@ class FileRepository(private val context: Context) {
     }
 
     companion object {
+        /**
+         * MT Manager-style single `.bak` backup: creates `<file>.bak` on first edit and
+         * updates that exact same `.bak` file on subsequent edits (never `.bak1`, `.bak2`, or `.bak.bak`).
+         */
+        fun ensureSingleBakBackup(file: File): File? {
+            if (!file.exists() || !file.isFile) return null
+            if (file.name.endsWith(".bak", ignoreCase = true)) return null
+            val bakFile = File(file.parentFile, "${file.name}.bak")
+            return runCatching {
+                file.copyTo(bakFile, overwrite = true)
+                bakFile
+            }.getOrNull()
+        }
+
+        fun isBakFile(name: String): Boolean = name.endsWith(".bak", ignoreCase = true) && name.length > 4
+
+        fun bakTargetFor(bakFile: File): File {
+            val baseName = if (bakFile.name.endsWith(".bak", ignoreCase = true)) {
+                bakFile.name.dropLast(4)
+            } else {
+                bakFile.name
+            }
+            return File(bakFile.parentFile, baseName)
+        }
+
+        fun bakFileFor(file: File): File = File(file.parentFile, "${file.name}.bak")
+
+        /** Restores `<name>.bak` onto `<name>` (overwrites active file with backup). */
+        fun restoreFromBak(bakFile: File): Result<File> = runCatching {
+            require(bakFile.exists() && bakFile.isFile) { "Backup file not found: ${bakFile.name}" }
+            require(isBakFile(bakFile.name)) { "Not a .bak file: ${bakFile.name}" }
+            val target = bakTargetFor(bakFile)
+            val tmp = File(bakFile.parentFile, ".${target.name}.restore_tmp")
+            bakFile.copyTo(tmp, overwrite = true)
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            target
+        }
+
+        /**
+         * Atomically swaps `<name>` ↔ `<name>.bak` (e.g. `app.apk` becomes `app.apk.bak`
+         * and `app.apk.bak` becomes `app.apk`).
+         */
+        fun swapWithBak(fileOrBak: File): Result<Pair<File, File>> = runCatching {
+            val isBak = isBakFile(fileOrBak.name)
+            val original = if (isBak) bakTargetFor(fileOrBak) else fileOrBak
+            val bak = if (isBak) fileOrBak else bakFileFor(fileOrBak)
+            require(bak.exists() && bak.isFile) { "Backup not found: ${bak.name}" }
+            if (!original.exists()) {
+                // If original was deleted, just restore
+                val restored = restoreFromBak(bak).getOrThrow()
+                return@runCatching restored to bak
+            }
+            val tmp = File(original.parentFile, ".${original.name}.swap_tmp")
+            // original -> tmp, bak -> original, tmp -> bak
+            original.copyTo(tmp, overwrite = true)
+            bak.copyTo(original, overwrite = true)
+            tmp.copyTo(bak, overwrite = true)
+            tmp.delete()
+            original to bak
+        }
+
         fun classifyFile(name: String): FileCategory {
             val lower = name.lowercase()
             val ext = lower.substringAfterLast('.', "")
@@ -1509,8 +2286,8 @@ class FileRepository(private val context: Context) {
                 lower == "mps_code.c" || lower == "sales_code.dat" || lower == "cscversion.txt"
             ) return FileCategory.TEXT
             return when (ext) {
-                "apk", "apks", "xapk", "aab" -> FileCategory.APK
-                "zip", "jar", "tar", "gz", "7z", "rar", "aar" -> FileCategory.ARCHIVE
+                "apk", "apks", "xapk", "apkm", "aab" -> FileCategory.APK
+                "zip", "jar", "tar", "tgz", "gz", "7z", "rar", "aar" -> FileCategory.ARCHIVE
                 "dex", "odex", "vdex", "arsc" -> FileCategory.DEX
                 "kt", "kts", "java", "smali", "xml", "json", "sh", "py", "js", "ts",
                 "c", "cpp", "h", "gradle", "pro", "prop", "properties", "ini", "toml",
@@ -1525,8 +2302,9 @@ class FileRepository(private val context: Context) {
         }
 
         fun isArchive(name: String): Boolean {
-            val ext = name.substringAfterLast('.', "").lowercase()
-            return ext in setOf("zip", "jar", "apk", "aar")
+            val lower = name.lowercase(Locale.ROOT)
+            val ext = lower.substringAfterLast('.', "")
+            return ext in setOf("zip", "jar", "apk", "apks", "xapk", "apkm", "aar", "tar", "tgz", "gz", "7z")
         }
 
         fun isLikelyText(name: String): Boolean {

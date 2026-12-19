@@ -4,29 +4,39 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -57,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import com.example.AppCheckConfig
 import com.example.data.AiChatMessage
 import com.example.data.AiProposedAction
+import com.example.data.AiReasoningLevel
 import com.example.ui.theme.JetBrainsMonoFont
 import com.example.ui.theme.LocalDualDexColors
 
@@ -64,11 +75,15 @@ import com.example.ui.theme.LocalDualDexColors
 fun AiAssistantScreen(
     messages: List<AiChatMessage>,
     streamingText: String?,
+    statusText: String?,
     isBusy: Boolean,
+    reasoningLevel: AiReasoningLevel,
     contextLabel: String?,
     activePath: String,
+    onSelectReasoning: (AiReasoningLevel) -> Unit,
     onSendPrompt: (String) -> Unit,
     onApplyAction: (messageId: String, action: AiProposedAction) -> Unit,
+    onApplyAllActions: (messageId: String, actions: List<AiProposedAction>) -> Unit,
     onDismissAction: (messageId: String, actionId: String) -> Unit,
     onClearChat: () -> Unit,
     onClearContext: () -> Unit,
@@ -80,6 +95,14 @@ fun AiAssistantScreen(
     var input by remember { mutableStateOf("") }
     var showAppCheckDialog by remember { mutableStateOf(false) }
 
+    val listState = rememberLazyListState()
+    LaunchedEffect(messages.size, streamingText, isBusy) {
+        val total = messages.size + (if (streamingText != null || isBusy) 1 else 0)
+        if (total > 0) {
+            listState.animateScrollToItem(total - 1)
+        }
+    }
+
     BackHandler(onBack = onClose)
 
     Column(
@@ -87,7 +110,7 @@ fun AiAssistantScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
     ) {
         Row(
             modifier = Modifier
@@ -103,9 +126,9 @@ fun AiAssistantScreen(
             Icon(Icons.Filled.AutoAwesome, null, tint = ext.activePaneBorder, modifier = Modifier.size(20.dp))
             Spacer(modifier = Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text("DualDex AI (Gemini)", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                Text("DualDex AI Agent", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
                 Text(
-                    "App Check: ${AppCheckConfig.activeMode}",
+                    "${reasoningLevel.label} thinking · Tool Agent · ${AppCheckConfig.activeMode}",
                     style = MaterialTheme.typography.labelSmall,
                     color = ext.apkColor,
                     maxLines = 1,
@@ -116,10 +139,34 @@ fun AiAssistantScreen(
                 onClick = { showAppCheckDialog = true },
                 modifier = Modifier.testTag("ai_settings_button")
             ) {
-                Icon(Icons.Filled.Settings, "App Check settings", modifier = Modifier.size(20.dp))
+                Icon(Icons.Filled.Settings, "AI settings", modifier = Modifier.size(20.dp))
             }
             IconButton(onClick = onClearChat) {
                 Icon(Icons.Filled.DeleteSweep, "Clear chat", modifier = Modifier.size(20.dp))
+            }
+        }
+
+        // Reasoning Mode bar (Fast / Smart / Deep)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "Mode:",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            AiReasoningLevel.entries.forEach { lvl ->
+                FilterChip(
+                    selected = lvl == reasoningLevel,
+                    onClick = { onSelectReasoning(lvl) },
+                    label = { Text(lvl.label, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.testTag("ai_mode_${lvl.name.lowercase()}")
+                )
             }
         }
 
@@ -158,11 +205,11 @@ fun AiAssistantScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             listOf(
-                "Convert APK to Android 13",
+                "Inspect this folder & summarize",
+                "Build a complete utility script",
+                "Adapt APK for Android ${android.os.Build.VERSION.RELEASE}",
                 "Analyze crash logs",
-                "Explain this file",
-                "Strip sig & re-sign steps",
-                "Find bugs or risky code"
+                "Review & improve this code"
             ).forEach { chip ->
                 FilterChip(
                     selected = false,
@@ -176,6 +223,7 @@ fun AiAssistantScreen(
 
         // Chat stream
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
@@ -191,14 +239,15 @@ fun AiAssistantScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                "Ask Gemini to analyze or edit your files",
+                                "Autonomous Coding & RE Agent",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = ext.activePaneBorder
                             )
                             Text(
                                 "• Active folder: $activePath\n" +
-                                    "• Long-press any file or group of files → Ask AI to attach them automatically.\n" +
-                                    "• Any file edits or shell commands proposed by Gemini appear as Apply / Dismiss cards so you stay in full control.",
+                                    "• I can browse folders, read files, search code, inspect APKs, and check logs automatically before answering.\n" +
+                                    "• Ask me in Arabic or English to build apps, refactor code, debug crashes, or reverse-engineer APKs.\n" +
+                                    "• Use Smart / Deep mode for complex multi-file coding and APK tasks.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -208,6 +257,7 @@ fun AiAssistantScreen(
             }
 
             items(messages, key = { it.id }) { msg ->
+                val pendingActions = msg.actions.filter { !it.applied && !it.dismissed }
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = if (msg.isUser) Alignment.End else Alignment.Start
@@ -222,6 +272,34 @@ fun AiAssistantScreen(
                         modifier = Modifier.fillMaxWidth(if (msg.isUser) 0.88f else 0.96f)
                     ) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (msg.toolTrace.isNotEmpty()) {
+                                Surface(
+                                    color = ext.activePaneHeader,
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Filled.Build, null, tint = ext.activePaneBorder, modifier = Modifier.size(12.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                "Inspected ${msg.toolTrace.size} step(s)",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
+                                                color = ext.activePaneBorder
+                                            )
+                                        }
+                                        msg.toolTrace.forEach { step ->
+                                            Text(
+                                                "• $step",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont, fontSize = 9.5.sp),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             Text(
                                 text = msg.text,
                                 style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
@@ -230,6 +308,16 @@ fun AiAssistantScreen(
                             if (msg.isError && msg.text.contains("App Check", ignoreCase = true)) {
                                 TextButton(onClick = { showAppCheckDialog = true }) {
                                     Text("Open App Check Settings")
+                                }
+                            }
+                            if (pendingActions.size > 1) {
+                                Button(
+                                    onClick = { onApplyAllActions(msg.id, pendingActions) },
+                                    modifier = Modifier.fillMaxWidth().testTag("ai_apply_all_button")
+                                ) {
+                                    Icon(Icons.Filled.DoneAll, null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Apply All (${pendingActions.size} actions)")
                                 }
                             }
                             msg.actions.forEach { act ->
@@ -261,11 +349,23 @@ fun AiAssistantScreen(
                                 color = ext.activePaneBorder
                             )
                             Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = streamingText?.ifBlank { "Thinking..." } ?: "Thinking...",
-                                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (!statusText.isNullOrBlank()) {
+                                    Text(
+                                        text = statusText,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFont,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        color = ext.activePaneBorder
+                                    )
+                                }
+                                Text(
+                                    text = streamingText?.ifBlank { "Thinking..." } ?: "Thinking...",
+                                    style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         }
                     }
                 }
@@ -283,8 +383,18 @@ fun AiAssistantScreen(
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
-                placeholder = { Text("Ask AI to inspect, edit, or run...") },
-                maxLines = 3,
+                placeholder = { Text("Ask AI to build, inspect, fix, or run...") },
+                maxLines = 4,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(
+                    onSend = {
+                        if (!isBusy && input.isNotBlank()) {
+                            val prompt = input.trim()
+                            input = ""
+                            onSendPrompt(prompt)
+                        }
+                    }
+                ),
                 modifier = Modifier.weight(1f).testTag("ai_prompt_input")
             )
             Spacer(modifier = Modifier.width(6.dp))
@@ -419,10 +529,10 @@ private fun AiActionCard(
             }
             if (action.content.isNotBlank()) {
                 Text(
-                    action.content.take(220) + if (action.content.length > 220) "..." else "",
+                    action.content.take(260) + if (action.content.length > 260) "..." else "",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont, fontSize = 10.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 5,
+                    maxLines = 6,
                     overflow = TextOverflow.Ellipsis
                 )
             }

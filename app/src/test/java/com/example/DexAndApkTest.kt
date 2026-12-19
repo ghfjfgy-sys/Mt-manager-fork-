@@ -1,6 +1,8 @@
 package com.example
 
+import androidx.test.core.app.ApplicationProvider
 import com.example.data.ApkToolkit
+import com.example.data.ApkV2V3Signer
 import com.example.data.DexToolkit
 import com.example.model.FileCategory
 import com.example.model.FileEntry
@@ -221,5 +223,133 @@ class DexAndApkTest {
 
         System.arraycopy(dataBytes, 0, dex, dataBase, dataBytes.size)
         return DexToolkit.repairBytes(dex, "classes.dex").first
+    }
+
+    @Test
+    fun apkToolkit_multiDexListsAndExtractsOrderedSelection() = runTest {
+        val dexBytes = buildMinimalDex()
+        val apk = File.createTempFile("multidex_sample", ".apk")
+        try {
+            ZipOutputStream(FileOutputStream(apk)).use { zos ->
+                // Write out of order to ensure numeric DEX sorting
+                listOf("classes7.dex", "classes2.dex", "classes10.dex", "classes.dex", "classes3.dex").forEach { name ->
+                    zos.putNextEntry(ZipEntry(name))
+                    zos.write(dexBytes)
+                    zos.closeEntry()
+                }
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zos.write("manifest".toByteArray())
+                zos.closeEntry()
+            }
+
+            val details = ApkToolkit.listDexEntryDetails(apk.absolutePath)
+            assertEquals(
+                listOf("classes.dex", "classes2.dex", "classes3.dex", "classes7.dex", "classes10.dex"),
+                details.map { it.name }
+            )
+            assertTrue(details.all { it.sizeBytes == dexBytes.size.toLong() })
+
+            val subset = ApkToolkit.extractDexEntries(apk.absolutePath, listOf("classes7.dex", "classes2.dex")).getOrThrow()
+            assertEquals(listOf("classes2.dex", "classes7.dex"), subset.map { it.name })
+            assertEquals(2, subset.size)
+
+            val single = ApkToolkit.extractDexEntries(apk.absolutePath, listOf("classes3.dex")).getOrThrow()
+            assertEquals(listOf("classes3.dex"), single.map { it.name })
+        } finally {
+            apk.delete()
+        }
+    }
+
+    @Test
+    fun apkToolkit_updateApkInPlaceCreatesSingleBakAndSignsV1V2V3() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "dualdex_apk_edit_${System.nanoTime()}").apply { mkdirs() }
+        val fallbackDir = File(tmpDir, "fallback").apply { mkdirs() }
+        try {
+            val apk = File(tmpDir, "system_demo.apk")
+            ZipOutputStream(FileOutputStream(apk)).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml")); zos.write(byteArrayOf(3, 0, 8, 0)); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("assets/config.json")); zos.write("{\"v\":1}".toByteArray()); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("classes.dex")); zos.write(buildMinimalDex()); zos.closeEntry()
+            }
+
+            // First edit: Save & Sign
+            val report1 = ApkToolkit.updateApkEntriesInPlace(
+                context = ctx,
+                archivePath = apk.absolutePath,
+                replacements = mapOf("assets/config.json" to "{\"v\":2}".toByteArray()),
+                signApk = true,
+                fallbackDir = fallbackDir
+            ).getOrThrow()
+
+            assertTrue(report1.signed)
+            assertFalse(report1.savedToFallbackCopy)
+            val bakFile = File(tmpDir, "system_demo.apk.bak")
+            assertTrue("Expected single .apk.bak file", bakFile.exists())
+            assertEquals("{\"v\":2}", String(ApkToolkit.extractEntry(apk.absolutePath, "assets/config.json").getOrThrow()))
+
+            // Second edit updates cleanly without creating .bak1 / .bak2
+            val report2 = ApkToolkit.updateApkEntriesInPlace(
+                context = ctx,
+                archivePath = apk.absolutePath,
+                replacements = mapOf("assets/config.json" to "{\"v\":3}".toByteArray()),
+                signApk = true,
+                fallbackDir = fallbackDir
+            ).getOrThrow()
+
+            assertTrue(report2.signed)
+            assertFalse(File(tmpDir, "system_demo.apk.bak1").exists())
+            assertFalse(File(tmpDir, "system_demo.apk.bak2").exists())
+            // Second edit updates existing single .bak in-place (holds pre-edit v:2) with no .bak1/.bak2
+            assertEquals("{\"v\":2}", String(ApkToolkit.extractEntry(bakFile.absolutePath, "assets/config.json").getOrThrow()))
+            assertEquals("{\"v\":3}", String(ApkToolkit.extractEntry(apk.absolutePath, "assets/config.json").getOrThrow()))
+
+            val sigVerify = ApkV2V3Signer.verifyV2V3Block(apk)
+            assertTrue("Modified APK should have Signing Block", sigVerify.hasSigningBlock)
+            assertTrue("Modified APK should have v2 scheme", sigVerify.hasV2)
+            assertTrue("Modified APK should have v3 scheme", sigVerify.hasV3)
+            assertTrue("Signed APK v2 verification should pass", sigVerify.v2SignatureValid)
+            assertTrue("Signed APK v3 verification should pass", sigVerify.v3SignatureValid)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun apkToolkit_updateNestedApkManifestInsideApksBundle() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "dualdex_apks_edit_${System.nanoTime()}").apply { mkdirs() }
+        val fallbackDir = File(tmpDir, "fallback").apply { mkdirs() }
+        try {
+            val baseApkBytes = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("AndroidManifest.xml")); zos.write("<manifest package=\"old\"/>".toByteArray()); zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("classes.dex")); zos.write(buildMinimalDex()); zos.closeEntry()
+                }
+            }.toByteArray()
+
+            val apksBundle = File(tmpDir, "demo.apks")
+            ZipOutputStream(FileOutputStream(apksBundle)).use { zos ->
+                zos.putNextEntry(ZipEntry("base.apk")); zos.write(baseApkBytes); zos.closeEntry()
+            }
+
+            val extractedBefore = ApkToolkit.extractEntry("${apksBundle.absolutePath}!/base.apk", "AndroidManifest.xml").getOrThrow()
+            assertEquals("<manifest package=\"old\"/>", String(extractedBefore))
+
+            val rep = ApkToolkit.updateApkEntriesInPlace(
+                context = ctx,
+                archivePath = apksBundle.absolutePath,
+                replacements = mapOf("base.apk!/AndroidManifest.xml" to "<manifest package=\"new.mod\"/>".toByteArray()),
+                signApk = true,
+                fallbackDir = fallbackDir
+            ).getOrThrow()
+
+            assertTrue(rep.signed)
+            assertTrue(File(tmpDir, "demo.apks.bak").exists())
+            val extractedAfter = ApkToolkit.extractEntry("${apksBundle.absolutePath}!/base.apk", "AndroidManifest.xml").getOrThrow()
+            assertEquals("<manifest package=\"new.mod\"/>", String(extractedAfter))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

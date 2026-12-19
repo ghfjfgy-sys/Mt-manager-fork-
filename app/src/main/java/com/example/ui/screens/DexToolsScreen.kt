@@ -16,7 +16,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -62,12 +64,26 @@ import androidx.compose.ui.unit.sp
 import com.example.data.DexClassInfo
 import com.example.data.DexStringEntry
 import com.example.data.DexToolkit
+import com.example.model.DexSliceData
 import com.example.ui.theme.JetBrainsMonoFont
 import com.example.ui.theme.LocalDualDexColors
+import com.example.ui.theme.LocalThemeStyle
+import com.example.ui.theme.ThemeStyle
+
+private data class DexTaggedClass(
+    val dexName: String,
+    val info: DexClassInfo
+)
+
+private data class DexTaggedString(
+    val dexName: String,
+    val entry: DexStringEntry
+)
 
 /**
  * MT Manager-inspired Dex Editor Plus:
- * - Default tab opens a real hierarchical Package Tree browser (`com` → `example` → Class → Fields & Methods)
+ * - Supports opening single `classes.dex` or merged Multi-DEX (`classes.dex` .. `classesN.dex`)
+ * - Hierarchical Package Tree browser (`com` → `example` → Class → Fields & Methods)
  * - Tapping any method opens its Smali bytecode summary inside Smali Studio (with Java & CFG Flow Chart)
  * - Includes Strings/Decryption, Header Repair, and Anti-Confusion tabs
  */
@@ -76,6 +92,9 @@ fun DexToolsScreen(
     sourcePath: String,
     fileName: String,
     bytes: ByteArray,
+    multiDexEntries: List<DexSliceData> = emptyList(),
+    availableApkDexNames: List<String> = emptyList(),
+    onPickApkDex: (() -> Unit)? = null,
     onOpenSmaliMethod: (title: String, smaliCode: String) -> Unit,
     onSaveRepairedDex: (ByteArray, String) -> Unit,
     onSaveMappingTxt: (String, String) -> Unit,
@@ -84,15 +103,56 @@ fun DexToolsScreen(
     onClose: () -> Unit
 ) {
     val ext = LocalDualDexColors.current
+    val style = LocalThemeStyle.current
     val clipboard = LocalClipboardManager.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var currentPkg by remember { mutableStateOf("") }
-    var selectedClass by remember { mutableStateOf<DexClassInfo?>(null) }
+    var selectedClass by remember { mutableStateOf<DexTaggedClass?>(null) }
 
-    val classes = remember(bytes) { DexToolkit.parseClassTree(bytes, limit = 2500) }
-    val diagnostic = remember(bytes) { DexToolkit.inspect(bytes, fileName) }
-    val strings = remember(bytes) { DexToolkit.extractStrings(bytes, limit = 1500) }
-    val antiConf = remember(bytes) { DexToolkit.analyzeAntiConfusion(bytes) }
+    val effectiveSlices = remember(fileName, bytes, multiDexEntries) {
+        if (multiDexEntries.isNotEmpty()) multiDexEntries
+        else listOf(DexSliceData(fileName, bytes))
+    }
+    // null means "All loaded DEX slices" (when >1 loaded)
+    var activeDexFilter by remember(effectiveSlices) {
+        mutableStateOf<String?>(if (effectiveSlices.size > 1) null else effectiveSlices.first().name)
+    }
+    val focusedSlice = remember(effectiveSlices, activeDexFilter) {
+        effectiveSlices.firstOrNull { it.name == activeDexFilter } ?: effectiveSlices.first()
+    }
+
+    val perSliceLimit = remember(effectiveSlices.size) {
+        when {
+            effectiveSlices.size <= 1 -> 3500
+            effectiveSlices.size <= 4 -> 1800
+            else -> 1200
+        }
+    }
+    val allTaggedClasses = remember(effectiveSlices, perSliceLimit) {
+        effectiveSlices.flatMap { slice ->
+            DexToolkit.parseClassTree(slice.bytes, limit = perSliceLimit).map { DexTaggedClass(slice.name, it) }
+        }
+    }
+    val filteredClasses = remember(allTaggedClasses, activeDexFilter) {
+        if (activeDexFilter == null) allTaggedClasses
+        else allTaggedClasses.filter { it.dexName == activeDexFilter }
+    }
+
+    val perSliceStringLimit = remember(effectiveSlices.size) {
+        if (effectiveSlices.size <= 1) 1500 else maxOf(350, 1800 / effectiveSlices.size)
+    }
+    val allTaggedStrings = remember(effectiveSlices, perSliceStringLimit) {
+        effectiveSlices.flatMap { slice ->
+            DexToolkit.extractStrings(slice.bytes, limit = perSliceStringLimit).map { DexTaggedString(slice.name, it) }
+        }
+    }
+    val filteredStrings = remember(allTaggedStrings, activeDexFilter) {
+        if (activeDexFilter == null) allTaggedStrings
+        else allTaggedStrings.filter { it.dexName == activeDexFilter }
+    }
+
+    val diagnostic = remember(focusedSlice) { DexToolkit.inspect(focusedSlice.bytes, focusedSlice.name) }
+    val antiConf = remember(focusedSlice) { DexToolkit.analyzeAntiConfusion(focusedSlice.bytes) }
 
     BackHandler {
         when {
@@ -136,29 +196,59 @@ fun DexToolsScreen(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (selectedClass != null) selectedClass!!.simpleName else "Dex Editor Plus",
+                    text = if (selectedClass != null) selectedClass!!.info.simpleName else "Dex Editor Plus",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val subtitle = if (effectiveSlices.size > 1 && activeDexFilter == null) {
+                    "${effectiveSlices.size} DEX merged • ${filteredClasses.size} classes"
+                } else {
+                    "${focusedSlice.name} • ${filteredClasses.size} classes • v${diagnostic.version}"
+                }
                 Text(
-                    text = "$fileName • ${classes.size} classes • v${diagnostic.version}",
+                    text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            if (onPickApkDex != null && availableApkDexNames.size > 1) {
+                Surface(
+                    color = ext.activePaneBorder.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(
+                        when (style) {
+                            ThemeStyle.SAMSUNG_ONEUI9 -> 14.dp
+                            ThemeStyle.IPHONE_GLASS -> 12.dp
+                            ThemeStyle.MT_MANAGER -> 4.dp
+                            ThemeStyle.DUALDEX -> 6.dp
+                        }
+                    ),
+                    border = BorderStroke(0.8.dp, ext.activePaneBorder.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .padding(end = 2.dp)
+                        .clickable { onPickApkDex() }
+                        .testTag("dex_switch_picker_button")
+                ) {
+                    Text(
+                        text = if (effectiveSlices.size > 1) "DEX (${effectiveSlices.size}/${availableApkDexNames.size})" else "DEX ▾",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
+                        color = ext.activePaneBorder,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                    )
+                }
+            }
             IconButton(
                 onClick = {
                     val summary = buildString {
-                        appendLine("DEX file: $sourcePath ($fileName)")
-                        appendLine("Version: ${diagnostic.version} | Healthy: ${diagnostic.isHealthy} | Classes: ${classes.size}")
-                        selectedClass?.let { cls ->
-                            appendLine("Inspecting class: ${cls.descriptor}")
+                        appendLine("DEX file: $sourcePath (${focusedSlice.name}, ${effectiveSlices.size} loaded)")
+                        appendLine("Version: ${diagnostic.version} | Healthy: ${diagnostic.isHealthy} | Visible classes: ${filteredClasses.size}")
+                        selectedClass?.info?.let { cls ->
+                            appendLine("Inspecting class (${selectedClass?.dexName}): ${cls.descriptor}")
                             appendLine("Fields (${cls.fields.size}): ${cls.fields.take(15).joinToString { it.name }}")
                             appendLine("Methods (${cls.methods.size}): ${cls.methods.take(20).joinToString { it.name }}")
-                        } ?: appendLine("Top classes: ${classes.take(25).joinToString { it.descriptor }}")
+                        } ?: appendLine("Top classes: ${filteredClasses.take(25).joinToString { it.info.descriptor }}")
                     }
                     onAskAi(summary)
                 },
@@ -182,6 +272,88 @@ fun DexToolsScreen(
             }
         }
 
+        // Multi-DEX Slice Selector Strip (works across all 4 themes!)
+        if (effectiveSlices.size > 1 || availableApkDexNames.size > 1) {
+            val pillRadius = when (style) {
+                ThemeStyle.SAMSUNG_ONEUI9 -> 16.dp
+                ThemeStyle.IPHONE_GLASS -> 12.dp
+                ThemeStyle.DUALDEX -> 8.dp
+                ThemeStyle.MT_MANAGER -> 4.dp
+            }
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (effectiveSlices.size > 1) {
+                    item(key = "__all__") {
+                        val isAll = activeDexFilter == null
+                        Surface(
+                            color = if (isAll) ext.activePaneBorder.copy(alpha = 0.18f)
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(pillRadius),
+                            border = if (isAll) BorderStroke(1.dp, ext.activePaneBorder) else null,
+                            modifier = Modifier.clickable {
+                                activeDexFilter = null
+                                selectedClass = null
+                            }
+                        ) {
+                            Text(
+                                text = "All (${effectiveSlices.size})",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (isAll) ext.activePaneBorder else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+                items(effectiveSlices, key = { it.name }) { slice ->
+                    val isSelected = activeDexFilter == slice.name
+                    Surface(
+                        color = if (isSelected) ext.apkColor.copy(alpha = 0.18f)
+                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(pillRadius),
+                        border = if (isSelected) BorderStroke(1.dp, ext.apkColor) else null,
+                        modifier = Modifier.clickable {
+                            activeDexFilter = slice.name
+                            selectedClass = null
+                        }
+                    ) {
+                        Text(
+                            text = slice.name,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = JetBrainsMonoFont,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            ),
+                            color = if (isSelected) ext.apkColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                if (onPickApkDex != null && availableApkDexNames.size > 1) {
+                    item(key = "__pick__") {
+                        Surface(
+                            color = ext.folderColor.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(pillRadius),
+                            border = BorderStroke(0.8.dp, ext.folderColor.copy(alpha = 0.5f)),
+                            modifier = Modifier.clickable { onPickApkDex() }
+                        ) {
+                            Text(
+                                text = "+ Pick DEX (${availableApkDexNames.size})",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = ext.folderColor,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = ext.borderSubtle)
+        }
+
         TabRow(selectedTabIndex = selectedTab) {
             Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Classes", maxLines = 1) })
             Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Strings", maxLines = 1) })
@@ -196,19 +368,21 @@ fun DexToolsScreen(
                 val cls = selectedClass
                 if (cls != null) {
                     DexClassDetailView(
-                        cls = cls,
+                        cls = cls.info,
+                        dexSourceName = if (effectiveSlices.size > 1) cls.dexName else null,
                         onBack = { selectedClass = null },
                         onOpenMethod = { method ->
-                            onOpenSmaliMethod("${cls.simpleName}.${method.name}()", method.smaliCode)
+                            onOpenSmaliMethod("${cls.info.simpleName}.${method.name}()", method.smaliCode)
                         },
                         onCopyName = {
-                            clipboard.setText(AnnotatedString(cls.fullName))
-                            onMessage("Copied ${cls.fullName}")
+                            clipboard.setText(AnnotatedString(cls.info.fullName))
+                            onMessage("Copied ${cls.info.fullName}")
                         }
                     )
                 } else {
                     DexPackageTreeView(
-                        classes = classes,
+                        classes = filteredClasses,
+                        showDexBadge = effectiveSlices.size > 1 && activeDexFilter == null,
                         currentPkg = currentPkg,
                         onNavigatePkg = { currentPkg = it },
                         onOpenClass = { selectedClass = it }
@@ -220,12 +394,12 @@ fun DexToolsScreen(
                 var query by remember { mutableStateOf("") }
                 var encodedOnly by remember { mutableStateOf(false) }
                 var xorKey by remember { mutableStateOf("") }
-                var selectedString by remember { mutableStateOf<DexStringEntry?>(null) }
+                var selectedString by remember { mutableStateOf<DexTaggedString?>(null) }
 
-                val filtered = remember(strings, query, encodedOnly) {
-                    strings.filter { s ->
-                        (!encodedOnly || s.looksEncoded) &&
-                            (query.isBlank() || s.value.contains(query, ignoreCase = true))
+                val filtered = remember(filteredStrings, query, encodedOnly) {
+                    filteredStrings.filter { s ->
+                        (!encodedOnly || s.entry.looksEncoded) &&
+                            (query.isBlank() || s.entry.value.contains(query, ignoreCase = true))
                     }
                 }
 
@@ -233,7 +407,7 @@ fun DexToolsScreen(
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },
-                        label = { Text("Search ${strings.size} DEX strings...") },
+                        label = { Text("Search ${filteredStrings.size} DEX strings...") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -259,8 +433,8 @@ fun DexToolsScreen(
                     Spacer(modifier = Modifier.height(6.dp))
 
                     selectedString?.let { sel ->
-                        val candidates = remember(sel.value, xorKey) {
-                            DexToolkit.decodeAllCandidates(sel.value, xorKey)
+                        val candidates = remember(sel.entry.value, xorKey) {
+                            DexToolkit.decodeAllCandidates(sel.entry.value, xorKey)
                         }
                         Surface(
                             color = ext.activePaneHeader,
@@ -270,7 +444,7 @@ fun DexToolsScreen(
                             Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        "Decrypt / Decode #${sel.index}",
+                                        "Decrypt / Decode #${sel.entry.index} (${sel.dexName})",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = ext.activePaneBorder,
                                         modifier = Modifier.weight(1f)
@@ -280,7 +454,7 @@ fun DexToolsScreen(
                                     }
                                 }
                                 Text(
-                                    sel.value,
+                                    sel.entry.value,
                                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont),
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
@@ -317,8 +491,9 @@ fun DexToolsScreen(
 
                     LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         items(filtered) { item ->
+                            val isSel = selectedString?.dexName == item.dexName && selectedString?.entry?.index == item.entry.index
                             Surface(
-                                color = if (selectedString?.index == item.index) ext.activePaneBorder.copy(alpha = 0.16f)
+                                color = if (isSel) ext.activePaneBorder.copy(alpha = 0.16f)
                                 else MaterialTheme.colorScheme.surface,
                                 shape = RoundedCornerShape(6.dp),
                                 modifier = Modifier
@@ -329,20 +504,29 @@ fun DexToolsScreen(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    Column(modifier = Modifier.width(56.dp)) {
+                                        Text(
+                                            "#${item.entry.index}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont, fontSize = 10.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        if (effectiveSlices.size > 1) {
+                                            Text(
+                                                item.dexName.removeSuffix(".dex"),
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp),
+                                                color = ext.activePaneBorder,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
                                     Text(
-                                        "#${item.index}",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont, fontSize = 10.sp),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.width(46.dp)
-                                    )
-                                    Text(
-                                        item.value,
+                                        item.entry.value,
                                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFont),
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    if (item.looksEncoded) {
+                                    if (item.entry.looksEncoded) {
                                         Spacer(modifier = Modifier.width(4.dp))
                                         Text("ENC", style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp, fontWeight = FontWeight.Bold), color = ext.folderColor)
                                     }
@@ -444,8 +628,8 @@ fun DexToolsScreen(
                     item {
                         Button(
                             onClick = {
-                                val (fixed, fixes) = DexToolkit.repairBytes(bytes, fileName)
-                                val outName = "${fileName.substringBeforeLast('.')}_repaired.dex"
+                                val (fixed, fixes) = DexToolkit.repairBytes(focusedSlice.bytes, focusedSlice.name)
+                                val outName = "${focusedSlice.name.substringBeforeLast('.')}_repaired.dex"
                                 onSaveRepairedDex(fixed, outName)
                                 onMessage(
                                     if (fixes.isEmpty()) "Saved verified copy: $outName"
@@ -458,7 +642,7 @@ fun DexToolsScreen(
                         ) {
                             Icon(Icons.Filled.Build, null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Repair & Save Copy (*_repaired.dex)")
+                            Text("Repair & Save Copy (${focusedSlice.name})")
                         }
                     }
                 }
@@ -473,7 +657,7 @@ fun DexToolsScreen(
                     ) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                "Readability Score: ${antiConf.readabilityPercent}%",
+                                "Readability Score (${focusedSlice.name}): ${antiConf.readabilityPercent}%",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = ext.activePaneBorder
                             )
@@ -488,7 +672,7 @@ fun DexToolsScreen(
                             )
                             Button(
                                 onClick = {
-                                    val name = "${fileName.substringBeforeLast('.')}_mapping.txt"
+                                    val name = "${focusedSlice.name.substringBeforeLast('.')}_mapping.txt"
                                     onSaveMappingTxt(antiConf.mappingTxt, name)
                                     onMessage("Exported $name")
                                 },
@@ -534,10 +718,11 @@ fun DexToolsScreen(
 
 @Composable
 private fun DexPackageTreeView(
-    classes: List<DexClassInfo>,
+    classes: List<DexTaggedClass>,
+    showDexBadge: Boolean,
     currentPkg: String,
     onNavigatePkg: (String) -> Unit,
-    onOpenClass: (DexClassInfo) -> Unit
+    onOpenClass: (DexTaggedClass) -> Unit
 ) {
     val ext = LocalDualDexColors.current
     var query by remember { mutableStateOf("") }
@@ -546,18 +731,20 @@ private fun DexPackageTreeView(
         if (query.isBlank()) emptyList()
         else {
             val q = query.lowercase()
-            classes.filter { cls ->
+            classes.filter { tagged ->
+                val cls = tagged.info
                 cls.fullName.lowercase().contains(q) ||
                     cls.methods.any { it.name.lowercase().contains(q) } ||
                     cls.fields.any { it.name.lowercase().contains(q) }
-            }.take(300)
+            }.take(350)
         }
     }
 
     val childPackages = remember(classes, currentPkg) {
         val prefix = if (currentPkg.isEmpty()) "" else "$currentPkg/"
         val counts = linkedMapOf<String, Int>()
-        classes.forEach { cls ->
+        classes.forEach { tagged ->
+            val cls = tagged.info
             if (prefix.isEmpty()) {
                 if (cls.packagePath.isNotEmpty()) {
                     val seg = cls.packagePath.substringBefore('/')
@@ -575,7 +762,7 @@ private fun DexPackageTreeView(
     }
 
     val directClasses = remember(classes, currentPkg) {
-        classes.filter { it.packagePath == currentPkg }
+        classes.filter { it.info.packagePath == currentPkg }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -613,7 +800,7 @@ private fun DexPackageTreeView(
             value = query,
             onValueChange = { query = it },
             leadingIcon = { Icon(Icons.Filled.Search, null, modifier = Modifier.size(18.dp)) },
-            placeholder = { Text("Search classes, methods, fields...") },
+            placeholder = { Text("Search classes, methods, fields across loaded DEX...") },
             singleLine = true,
             modifier = Modifier
                 .fillMaxWidth()
@@ -626,7 +813,7 @@ private fun DexPackageTreeView(
         if (classes.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                 Text(
-                    "No class definitions found in this DEX file. Use Repair tab to inspect header integrity.",
+                    "No class definitions found in selected DEX. Use Repair tab to inspect header integrity.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -636,8 +823,13 @@ private fun DexPackageTreeView(
 
         LazyColumn(modifier = Modifier.weight(1f)) {
             if (query.isNotBlank()) {
-                items(searchMatches, key = { it.descriptor }) { cls ->
-                    DexClassRow(cls = cls, showFullName = true, onClick = { onOpenClass(cls) })
+                items(searchMatches, key = { "${it.dexName}:${it.info.descriptor}" }) { tagged ->
+                    DexClassRow(
+                        cls = tagged.info,
+                        dexNameBadge = if (showDexBadge) tagged.dexName else null,
+                        showFullName = true,
+                        onClick = { onOpenClass(tagged) }
+                    )
                 }
                 if (searchMatches.isEmpty()) {
                     item {
@@ -699,8 +891,13 @@ private fun DexPackageTreeView(
                     HorizontalDivider(thickness = 0.5.dp, color = ext.borderSubtle.copy(alpha = 0.5f))
                 }
 
-                items(directClasses, key = { it.descriptor }) { cls ->
-                    DexClassRow(cls = cls, showFullName = false, onClick = { onOpenClass(cls) })
+                items(directClasses, key = { "${it.dexName}:${it.info.descriptor}" }) { tagged ->
+                    DexClassRow(
+                        cls = tagged.info,
+                        dexNameBadge = if (showDexBadge) tagged.dexName else null,
+                        showFullName = false,
+                        onClick = { onOpenClass(tagged) }
+                    )
                 }
             }
         }
@@ -710,6 +907,7 @@ private fun DexPackageTreeView(
 @Composable
 private fun DexClassRow(
     cls: DexClassInfo,
+    dexNameBadge: String?,
     showFullName: Boolean,
     onClick: () -> Unit
 ) {
@@ -737,12 +935,29 @@ private fun DexClassRow(
         }
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = if (showFullName) cls.fullName else cls.simpleName,
-                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFont, fontWeight = FontWeight.Medium),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (showFullName) cls.fullName else cls.simpleName,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFont, fontWeight = FontWeight.Medium),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (!dexNameBadge.isNullOrEmpty()) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Surface(
+                        color = ext.activePaneBorder.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(4.dp)
+                    ) {
+                        Text(
+                            text = dexNameBadge.removeSuffix(".dex"),
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontFamily = JetBrainsMonoFont),
+                            color = ext.activePaneBorder,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
             Text(
                 text = "${cls.fields.size} fields • ${cls.methods.size} methods" +
                     (if (cls.accessText.isNotEmpty()) " • ${cls.accessText}" else ""),
@@ -758,6 +973,7 @@ private fun DexClassRow(
 @Composable
 private fun DexClassDetailView(
     cls: DexClassInfo,
+    dexSourceName: String? = null,
     onBack: () -> Unit,
     onOpenMethod: (com.example.data.DexMethodInfo) -> Unit,
     onCopyName: () -> Unit
@@ -783,6 +999,20 @@ private fun DexClassDetailView(
                             color = ext.activePaneBorder,
                             modifier = Modifier.weight(1f)
                         )
+                        if (dexSourceName != null) {
+                            Surface(
+                                color = ext.apkColor.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(4.dp),
+                                modifier = Modifier.padding(end = 6.dp)
+                            ) {
+                                Text(
+                                    dexSourceName,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontFamily = JetBrainsMonoFont),
+                                    color = ext.apkColor,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                         IconButton(onClick = onCopyName) {
                             Icon(Icons.Filled.ContentCopy, "Copy class name", modifier = Modifier.size(16.dp))
                         }

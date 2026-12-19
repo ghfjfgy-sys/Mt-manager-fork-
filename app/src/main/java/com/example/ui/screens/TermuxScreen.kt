@@ -25,7 +25,10 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.ShellBackend
 import com.example.data.ShellOutput
+import com.example.data.StorageAccessHelper
 import com.example.data.TermuxHelper
 import com.example.ui.theme.JetBrainsMonoFont
 import com.example.ui.theme.LocalDualDexColors
@@ -90,6 +94,9 @@ fun TermuxScreen(
     var cmdInput by remember { mutableStateOf("") }
     var isRunning by remember { mutableStateOf(false) }
     var history by remember { mutableStateOf<List<ShellOutput>>(emptyList()) }
+    var showAccessHub by remember { mutableStateOf(false) }
+    val allFilesOk = remember(context) { StorageAccessHelper.hasAllFilesAccess() }
+    val installOk = remember(context) { StorageAccessHelper.canInstallPackages(context) }
 
     fun execute(cmd: String) {
         val trimmed = cmd.trim()
@@ -188,6 +195,87 @@ fun TermuxScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = showAccessHub,
+                        onClick = { showAccessHub = !showAccessHub },
+                        label = { Text("Access & Wireless ADB") },
+                        trailingIcon = {
+                            Icon(
+                                imageVector = if (showAccessHub) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        modifier = Modifier.testTag("termux_access_hub_toggle")
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            if (!StorageAccessHelper.openDeveloperOptions(context)) {
+                                onMessage("Enable Developer Options in Settings > About Phone")
+                            }
+                        },
+                        modifier = Modifier.testTag("termux_dev_options_button")
+                    ) {
+                        Icon(Icons.Filled.Settings, null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Dev Opts", maxLines = 1)
+                    }
+                }
+                if (showAccessHub) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "AUTHORIZED ACCESS CHANNELS",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = ext.activePaneBorder
+                            )
+                            Text(
+                                "All Files: ${if (allFilesOk) "ON" else "OFF"} · Install APKs: ${if (installOk) "ON" else "OFF"} · Shizuku: ${if (shizukuReady) "READY" else "OFF"} · Root: ${if (rootReady) "ACTIVE" else "OFF"}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFont),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                "DocumentsProvider: active (DualDex visible in System File Picker & Termux)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString("adb pair <IP>:<PAIR_PORT> <CODE> && adb connect <IP>:<PORT>"))
+                                        onMessage("Copied Wireless ADB pair/connect template")
+                                    }
+                                ) {
+                                    Icon(Icons.Filled.ContentCopy, null, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Copy adb pair", style = MaterialTheme.typography.labelSmall)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString("adb shell sh /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.sh"))
+                                        onMessage("Copied Shizuku ADB start command")
+                                    }
+                                ) {
+                                    Icon(Icons.Filled.ContentCopy, null, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Copy Shizuku start", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -208,7 +296,18 @@ fun TermuxScreen(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf("ls -la", "pwd", "id", "df -h", "getprop ro.csc.sales_code", "getprop ro.product.model").forEach { quick ->
+                listOf(
+                    "id",
+                    "getenforce",
+                    "mount | head -n 30",
+                    "ls -la",
+                    "df -h",
+                    "getprop ro.build.version.release",
+                    "getprop ro.csc.sales_code",
+                    "getprop ro.product.model",
+                    "cat /proc/version",
+                    "ls -la /storage/emulated/0/Android/data"
+                ).forEach { quick ->
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(6.dp)

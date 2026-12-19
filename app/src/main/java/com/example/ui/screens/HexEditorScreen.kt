@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.FileRepository
 import com.example.model.HexDocument
+import com.example.ui.components.ApkSaveChangesDialog
 import com.example.ui.theme.JetBrainsMonoFont
 import com.example.ui.theme.LocalDualDexColors
 
@@ -67,6 +68,7 @@ fun HexEditorScreen(
     onPatchByte: (Long, Byte) -> Unit,
     onUndo: () -> Unit,
     onSave: () -> Unit,
+    onSaveArchiveAndSign: (signApk: Boolean) -> Unit = { _ -> onSave() },
     onLoadPage: (Long) -> Unit,
     onSearch: (pattern: String, asAscii: Boolean) -> Unit,
     onClose: () -> Unit
@@ -76,8 +78,15 @@ fun HexEditorScreen(
     var searchPattern by remember { mutableStateOf("") }
     var searchAsAscii by remember { mutableStateOf(false) }
     var editingOffset by remember { mutableStateOf<Long?>(null) }
+    var showSavePrompt by remember { mutableStateOf<Boolean?>(null) } // true=exiting, false=save icon
 
-    BackHandler(onBack = onClose)
+    val isArchiveTarget = doc.isArchiveEntry && doc.archivePath != null
+    val isApkTarget = isArchiveTarget && (doc.archivePath?.endsWith(".apk", ignoreCase = true) == true)
+
+    val handleBack: () -> Unit = {
+        if (doc.isDirty) showSavePrompt = true else onClose()
+    }
+    BackHandler(onBack = handleBack)
 
     val rowOffsets = remember(doc.bytes.size, doc.pageOffset) {
         val count = (doc.bytes.size + 7) / 8
@@ -104,7 +113,7 @@ fun HexEditorScreen(
                 .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onClose, modifier = Modifier.testTag("hex_back_button")) {
+            IconButton(onClick = handleBack, modifier = Modifier.testTag("hex_back_button")) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.cd_close))
             }
             Column(modifier = Modifier.weight(1f)) {
@@ -144,7 +153,9 @@ fun HexEditorScreen(
                 )
             }
             IconButton(
-                onClick = onSave,
+                onClick = {
+                    if (isApkTarget) showSavePrompt = false else onSave()
+                },
                 enabled = doc.isDirty && !doc.isReadOnly,
                 modifier = Modifier.testTag("hex_save_button")
             ) {
@@ -412,5 +423,56 @@ fun HexEditorScreen(
                 TextButton(onClick = { editingOffset = null }) { Text("Cancel") }
             }
         )
+    }
+
+    showSavePrompt?.let { isExiting ->
+        if (isArchiveTarget) {
+            val apkName = doc.archivePath?.let { java.io.File(it).name } ?: "archive.apk"
+            ApkSaveChangesDialog(
+                entryName = doc.title,
+                apkName = apkName,
+                isApk = isApkTarget,
+                isExiting = isExiting,
+                onDismiss = { showSavePrompt = null },
+                onSaveOnly = {
+                    showSavePrompt = null
+                    onSaveArchiveAndSign(false)
+                    if (isExiting) onClose()
+                },
+                onSaveAndSign = {
+                    showSavePrompt = null
+                    onSaveArchiveAndSign(true)
+                    if (isExiting) onClose()
+                },
+                onDiscard = {
+                    showSavePrompt = null
+                    onClose()
+                }
+            )
+        } else {
+            AlertDialog(
+                onDismissRequest = { showSavePrompt = null },
+                title = { Text("Unsaved Hex Patches", style = MaterialTheme.typography.titleMedium) },
+                text = { Text("Save ${doc.modifiedOffsets.size} modified byte(s) in '${doc.title}' (.bak will be updated)?") },
+                confirmButton = {
+                    Button(onClick = {
+                        showSavePrompt = null
+                        onSave()
+                        if (isExiting) onClose()
+                    }) { Text("Save & Close") }
+                },
+                dismissButton = {
+                    Row {
+                        if (isExiting) {
+                            TextButton(onClick = {
+                                showSavePrompt = null
+                                onClose()
+                            }) { Text("Discard", color = MaterialTheme.colorScheme.error) }
+                        }
+                        TextButton(onClick = { showSavePrompt = null }) { Text("Cancel") }
+                    }
+                }
+            )
+        }
     }
 }

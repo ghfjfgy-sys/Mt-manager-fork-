@@ -1,5 +1,9 @@
 package com.example.ui
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,20 +32,29 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.DualDexDirs
+import com.example.data.DualDexNotifications
 import com.example.data.ShizukuStatus
+import com.example.data.StorageAccessHelper
 import com.example.model.ActiveOverlay
 import com.example.model.FileCategory
 import com.example.model.FileEntry
@@ -51,10 +64,12 @@ import com.example.model.SplitMode
 import com.example.model.VfsLocation
 import com.example.ui.components.ApkChoiceDialog
 import com.example.ui.components.ApkSignDialog
+import com.example.ui.components.ApkUpdatedInstallDialog
 import com.example.ui.components.BatchActionsDialog
 import com.example.ui.components.CompressZipDialog
 import com.example.ui.components.CreateItemDialog
 import com.example.ui.components.DeleteConfirmDialog
+import com.example.ui.components.DexPickerDialog
 import com.example.ui.components.DualDexBottomBar
 import com.example.ui.components.DualDexDrawerContent
 import com.example.ui.components.DualDexTopBar
@@ -84,10 +99,18 @@ import com.example.ui.screens.RecycleBinScreen
 import com.example.ui.screens.RemoteStorageScreen
 import com.example.ui.screens.SamsungCscScreen
 import com.example.ui.screens.SearchScreen
+import com.example.ui.screens.SecretCodesScreen
 import com.example.ui.screens.SmaliStudioScreen
 import com.example.ui.screens.TermuxScreen
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import com.example.ui.theme.DualDexTheme
 import com.example.ui.theme.LocalDualDexColors
+import com.example.ui.theme.LocalIsDarkTheme
+import com.example.ui.theme.ThemeStyle
 import kotlinx.coroutines.launch
 
 @Composable
@@ -96,6 +119,53 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val appContext = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var notifEnabled by remember { mutableStateOf(DualDexNotifications.hasNotificationPermission(appContext)) }
+    var allFilesAccess by remember { mutableStateOf(StorageAccessHelper.hasAllFilesAccess()) }
+    var installUnknownAllowed by remember { mutableStateOf(StorageAccessHelper.canInstallPackages(appContext)) }
+    var storageBannerDismissed by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowGranted = StorageAccessHelper.hasAllFilesAccess()
+                val changed = nowGranted != allFilesAccess
+                allFilesAccess = nowGranted
+                val nowInstallAllowed = StorageAccessHelper.canInstallPackages(appContext)
+                val installChanged = nowInstallAllowed != installUnknownAllowed
+                installUnknownAllowed = nowInstallAllowed
+                notifEnabled = DualDexNotifications.hasNotificationPermission(appContext)
+                if (changed && nowGranted) {
+                    DualDexDirs.ensureStructure(appContext)
+                    vm.refreshBoth()
+                    vm.showToast("Internal Storage access granted")
+                }
+                if (installChanged && nowInstallAllowed) {
+                    vm.showToast("Install unknown apps enabled")
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notifEnabled = granted || DualDexNotifications.hasNotificationPermission(appContext)
+        vm.showToast(if (notifEnabled) "Notifications enabled" else "Notifications disabled")
+    }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !DualDexNotifications.hasNotificationPermission(appContext) &&
+            !vm.hasAskedNotificationPerm()
+        ) {
+            vm.markNotificationPermAsked()
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     val safFolderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -123,10 +193,33 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
         vm.clearSelection(state.activePane)
     }
 
-    DualDexTheme(themeMode = state.themeMode) {
+    DualDexTheme(themeMode = state.themeMode, themeStyle = state.themeStyle) {
         val ext = LocalDualDexColors.current
+        val isDarkNow = LocalIsDarkTheme.current
 
         Box(modifier = Modifier.fillMaxSize()) {
+            // Ambient blurred liquid-glass backdrop for iPhone Glass theme style
+            if (state.themeStyle == ThemeStyle.IPHONE_GLASS) {
+                val baseStart = if (isDarkNow) Color(0xFF070B16) else Color(0xFFE7EFFA)
+                val baseMid = if (isDarkNow) Color(0xFF0E1730) else Color(0xFFF4F7FD)
+                val baseEnd = if (isDarkNow) Color(0xFF091224) else Color(0xFFE3ECFA)
+                val orb1 = if (isDarkNow) Color(0x550A84FF) else Color(0x455AC8FA)
+                val orb2 = if (isDarkNow) Color(0x44BF5AF2) else Color(0x38AF52DE)
+                val orb3 = if (isDarkNow) Color(0x3864D2FF) else Color(0x4034C759)
+                val blurMod = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Modifier.blur(64.dp) else Modifier
+                Canvas(modifier = Modifier.fillMaxSize().then(blurMod)) {
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(baseStart, baseMid, baseEnd),
+                            start = Offset.Zero,
+                            end = Offset(size.width, size.height)
+                        )
+                    )
+                    drawCircle(color = orb1, radius = size.minDimension * 0.55f, center = Offset(size.width * 0.18f, size.height * 0.22f))
+                    drawCircle(color = orb2, radius = size.minDimension * 0.50f, center = Offset(size.width * 0.85f, size.height * 0.48f))
+                    drawCircle(color = orb3, radius = size.minDimension * 0.45f, center = Offset(size.width * 0.28f, size.height * 0.86f))
+                }
+            }
             ModalNavigationDrawer(
                 drawerState = drawerState,
                 gesturesEnabled = state.activeOverlay is ActiveOverlay.None,
@@ -198,6 +291,10 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                             scope.launch { drawerState.close() }
                             vm.openDeviceInfo()
                         },
+                        onOpenSecretCodes = {
+                            scope.launch { drawerState.close() }
+                            vm.openSecretCodes()
+                        },
                         onOpenLogObserver = {
                             scope.launch { drawerState.close() }
                             vm.openLogObserver()
@@ -220,8 +317,39 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                         onShizukuAction = {
                             vm.onShizukuAction()
                         },
-                        onSelectThemeMode = { mode ->
-                            vm.setThemeMode(mode)
+                        notificationsEnabled = notifEnabled,
+                        onRequestNotifications = {
+                            scope.launch { drawerState.close() }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !DualDexNotifications.hasNotificationPermission(appContext)
+                            ) {
+                                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                runCatching {
+                                    val i = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                        putExtra(Settings.EXTRA_APP_PACKAGE, appContext.packageName)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    appContext.startActivity(i)
+                                }
+                            }
+                        },
+                        allFilesAccess = allFilesAccess,
+                        onRequestAllFilesAccess = {
+                            scope.launch { drawerState.close() }
+                            StorageAccessHelper.openAllFilesAccessSettings(appContext)
+                        },
+                        installUnknownAllowed = installUnknownAllowed,
+                        onRequestInstallUnknown = {
+                            scope.launch { drawerState.close() }
+                            StorageAccessHelper.openUnknownSourcesSettings(appContext)
+                        },
+                        onCycleThemeMode = {
+                            vm.cycleThemeMode()
+                        },
+                        themeStyle = state.themeStyle,
+                        onSelectThemeStyle = { style ->
+                            vm.setThemeStyle(style)
                         },
                         onRemoveBookmark = { path ->
                             vm.removeBookmark(path)
@@ -234,7 +362,7 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                 }
             ) {
                 Scaffold(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = if (state.themeStyle == ThemeStyle.IPHONE_GLASS) Color.Transparent else MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     topBar = {
                         val activePath = (state.focusedPane.location as? VfsLocation.Local)?.path
@@ -296,8 +424,37 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                             state.bookmarks.any { it.path == loc.path }
                         } ?: false
 
-                        Row(modifier = Modifier.fillMaxSize()) {
-                            if (state.splitMode == SplitMode.DUAL || state.splitMode == SplitMode.FOCUS_LEFT) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            if (!allFilesAccess && !storageBannerDismissed) {
+                                Surface(
+                                    color = ext.activePaneHeader,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "Allow Internal Storage access to copy, move, and edit files freely.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(
+                                            onClick = { StorageAccessHelper.openAllFilesAccessSettings(appContext) }
+                                        ) {
+                                            Text("Grant", color = ext.activePaneBorder)
+                                        }
+                                        TextButton(onClick = { storageBannerDismissed = true }) {
+                                            Text("Later")
+                                        }
+                                    }
+                                }
+                            }
+                            Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                if (state.splitMode == SplitMode.DUAL || state.splitMode == SplitMode.FOCUS_LEFT) {
                                 FilePane(
                                     pane = state.leftPane,
                                     isActive = state.activePane == PaneSide.LEFT,
@@ -315,6 +472,12 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                                             vm.openDialog(ActiveDialog.GoToPath(cur.path))
                                         }
                                     },
+                                    onRefresh = { vm.refreshPane(PaneSide.LEFT) },
+                                    onMountSafForPath = { p ->
+                                        val rel = p.replace('\\', '/').substringAfter("/0/", "Android/data").trim('/')
+                                        safFolderLauncher.launch(StorageAccessHelper.buildAndroidFolderSafUri(rel))
+                                    },
+                                    onRequestShizuku = { vm.onShizukuAction() },
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -337,8 +500,15 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                                             vm.openDialog(ActiveDialog.GoToPath(cur.path))
                                         }
                                     },
+                                    onRefresh = { vm.refreshPane(PaneSide.RIGHT) },
+                                    onMountSafForPath = { p ->
+                                        val rel = p.replace('\\', '/').substringAfter("/0/", "Android/data").trim('/')
+                                        safFolderLauncher.launch(StorageAccessHelper.buildAndroidFolderSafUri(rel))
+                                    },
+                                    onRequestShizuku = { vm.onShizukuAction() },
                                     modifier = Modifier.weight(1f)
                                 )
+                            }
                             }
                         }
                     }
@@ -370,7 +540,10 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                                 body = "File: ${overlay.doc.sourcePath}\nLanguage: ${overlay.doc.language.label}\n---\n${overlay.doc.content.take(10_000)}"
                             )
                         },
+                        onCompareBak = { vm.compareWithBak(overlay.doc.sourcePath) },
+                        onRestoreBak = { vm.restoreBakByPath(overlay.doc.sourcePath) },
                         onSave = { vm.saveEditorDocument() },
+                        onSaveArchiveAndSign = { signApk -> vm.saveEditorToArchive(signApk) },
                         onClose = { vm.closeOverlay() }
                     )
                     is ActiveOverlay.Hex -> HexEditorScreen(
@@ -379,6 +552,7 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                         onPatchByte = { offset, b -> vm.patchHexByte(offset, b) },
                         onUndo = { vm.undoHexPatch() },
                         onSave = { vm.saveHexDocument() },
+                        onSaveArchiveAndSign = { signApk -> vm.saveHexToArchive(signApk) },
                         onLoadPage = { vm.loadHexPage(it) },
                         onSearch = { pat, ascii -> vm.searchHexPattern(pat, ascii) },
                         onClose = { vm.closeOverlay() }
@@ -386,7 +560,10 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                     is ActiveOverlay.Apk -> ApkInspectorScreen(
                         details = overlay.details,
                         onBrowseContents = { vm.browseApkContents(it) },
-                        onOpenDexEntry = { dexName -> vm.openApkDex(overlay.details.apkPath, dexName) },
+                        onOpenDexEntry = { dexName ->
+                            if (dexName.isBlank()) vm.openApkDex(overlay.details.apkPath, askPickerIfMulti = true)
+                            else vm.openApkDex(overlay.details.apkPath, dexName, askPickerIfMulti = false)
+                        },
                         onOpenArsc = { vm.openApkArsc(overlay.details.apkPath) },
                         onOpenAxml = { vm.openApkManifest(overlay.details.apkPath) },
                         onSignApk = { vm.openApkSignDialog(overlay.details.apkPath, "${overlay.details.packageName}.apk") },
@@ -447,22 +624,30 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                             )
                         },
                         onCopyDigest = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-                        onClose = { vm.closeOverlay() }
+                        onClose = { vm.closeOverlay() },
+                        lastExportedApkName = state.lastExportedApkName,
+                        onOpenExtractedFolder = { vm.openExtractedApksFolder() }
                     )
                     is ActiveOverlay.InstalledApps -> InstalledAppsScreen(
                         apps = overlay.apps,
                         onInspect = { vm.inspectApk(it.apkPath, isInstalled = true) },
                         onExportApk = { vm.copyApkToActivePane(it) },
-                        onClose = { vm.closeOverlay() }
+                        onClose = { vm.closeOverlay() },
+                        lastExportedApkName = state.lastExportedApkName,
+                        onOpenExtractedFolder = { vm.openExtractedApksFolder() }
                     )
                     is ActiveOverlay.Search -> SearchScreen(
                         rootLocation = overlay.rootLocation,
                         results = state.searchResults,
+                        searchHistory = state.searchHistory,
                         isSearching = state.isSearching,
-                        onExecuteSearch = { q, content, regex, cs, arch ->
-                            vm.executeSearch(q, content, regex, cs, arch)
+                        onExecuteSearch = { q, content, regex, cs, arch, sc, deepBin, record ->
+                            vm.executeSearch(q, content, regex, cs, arch, sc, deepBin, record)
                         },
+                        onCancelSearch = { vm.cancelSearch() },
+                        onClearHistory = { vm.clearSearchHistory() },
                         onOpenResult = { vm.openSearchResult(it) },
+                        onJumpToFolder = { vm.jumpToSearchResultFolder(it) },
                         onClose = { vm.closeOverlay() }
                     )
                     is ActiveOverlay.Diff -> DiffCompareScreen(
@@ -477,6 +662,14 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                         sourcePath = overlay.sourcePath,
                         fileName = overlay.fileName,
                         bytes = overlay.bytes,
+                        multiDexEntries = overlay.multiDexEntries,
+                        availableApkDexNames = overlay.availableApkDexNames,
+                        onPickApkDex = overlay.apkPath?.let { path ->
+                            {
+                                val loaded = overlay.multiDexEntries.map { it.name }.ifEmpty { listOf(overlay.fileName) }
+                                vm.reopenApkDexPicker(path, loaded)
+                            }
+                        },
                         onOpenSmaliMethod = { title, code -> vm.openSmaliCodeSnippet(title, code) },
                         onSaveRepairedDex = { data, name -> vm.saveBytesToActivePane(data, name) },
                         onSaveMappingTxt = { txt, name -> vm.saveTextToActivePane(txt, name) },
@@ -489,6 +682,9 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                         fileName = overlay.fileName,
                         bytes = overlay.bytes,
                         onSaveBytes = { data, name -> vm.saveBytesToActivePane(data, name) },
+                        onSaveToArchive = { arch, ep, data, sign, closeAfter ->
+                            vm.saveArchiveEntryBytes(arch, ep, data, sign, closeAfter)
+                        },
                         onAskAi = { summary -> vm.openAiWithCustomContext(overlay.fileName, summary) },
                         onMessage = { vm.showToast(it) },
                         onClose = { vm.closeOverlay() }
@@ -498,6 +694,9 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                         fileName = overlay.fileName,
                         bytes = overlay.bytes,
                         onSaveBytes = { data, name -> vm.saveBytesToActivePane(data, name) },
+                        onSaveToArchive = { arch, ep, data, sign, closeAfter ->
+                            vm.saveArchiveEntryBytes(arch, ep, data, sign, closeAfter)
+                        },
                         onAskAi = { summary -> vm.openAiWithCustomContext(overlay.fileName, summary) },
                         onMessage = { vm.showToast(it) },
                         onClose = { vm.closeOverlay() }
@@ -525,6 +724,8 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                             ?: "/storage/emulated/0"
                         KeystoreManagerScreen(
                             activeLocalDir = activeDir,
+                            defaultKeystoreName = state.defaultKeystoreName,
+                            onSetDefaultKeystore = { vm.setDefaultKeystore(it) },
                             onMessage = { vm.showToast(it) },
                             onClose = { vm.closeOverlay() }
                         )
@@ -533,7 +734,7 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                         useRoot = state.rootModeEnabled,
                         useShizuku = state.shizukuModeEnabled,
                         onOpenEfsFolder = { p ->
-                            vm.closeOverlay()
+                            vm.dismissOverlaysToRoot()
                             vm.navigateTo(state.activePane, VfsLocation.Local(p))
                         },
                         onMessage = { vm.showToast(it) },
@@ -559,11 +760,15 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                         AiAssistantScreen(
                             messages = state.aiMessages,
                             streamingText = state.aiStreamingText,
+                            statusText = state.aiStreamingStatus,
                             isBusy = state.aiIsBusy,
+                            reasoningLevel = state.aiReasoningLevel,
                             contextLabel = state.aiContextLabel,
                             activePath = activeDir,
+                            onSelectReasoning = { vm.setAiReasoningLevel(it) },
                             onSendPrompt = { vm.sendAiPrompt(it) },
                             onApplyAction = { msgId, act -> vm.applyAiAction(msgId, act) },
+                            onApplyAllActions = { msgId, list -> vm.applyAllAiActions(msgId, list) },
                             onDismissAction = { msgId, actId -> vm.dismissAiAction(msgId, actId) },
                             onClearChat = { vm.clearAiChat() },
                             onClearContext = { vm.clearAiContext() },
@@ -602,6 +807,9 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                     ActiveOverlay.RecycleBin -> RecycleBinScreen(
                         onMessage = { vm.showToast(it) },
                         onChanged = { vm.refreshBoth() },
+                        onClose = { vm.closeOverlay() }
+                    )
+                    ActiveOverlay.SecretCodes -> SecretCodesScreen(
                         onClose = { vm.closeOverlay() }
                     )
                     is ActiveOverlay.ImagePreview -> ImagePreviewScreen(
@@ -714,6 +922,7 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                 onOpenTermux = { vm.openTermuxOverlay() },
                 onOpenLogObserver = { vm.openLogObserver() },
                 onOpenDeviceInfo = { vm.openDeviceInfo() },
+                onOpenSecretCodes = { vm.openSecretCodes() },
                 onOpenInstalledApps = { vm.openInstalledAppsBrowser() },
                 onOpenSearch = { vm.openSearchOverlay() },
                 onComparePanes = { vm.compareSelectedAcrossPanes() },
@@ -732,31 +941,85 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                     importFileLauncher.launch(arrayOf("*/*"))
                 }
             )
-            is ActiveDialog.ApkChoice -> ApkChoiceDialog(
-                entry = dialog.entry,
+            is ActiveDialog.DexPicker -> DexPickerDialog(
+                apkName = dialog.apkName,
+                dexEntries = dialog.dexEntries,
+                preselected = dialog.preselected,
                 onDismiss = { vm.dismissDialog() },
-                onInstallApk = { vm.installApk(dialog.entry) },
-                onAskAi = { vm.openAiWithEntry(dialog.entry) },
-                onBrowseZip = {
-                    vm.dismissDialog()
-                    vm.browseApkContents(dialog.entry.path)
-                },
-                onOpenDexPlus = { vm.openApkDex(dialog.entry.path) },
-                onOpenArsc = { vm.openApkArsc(dialog.entry.path) },
-                onOpenAxml = { vm.openApkManifest(dialog.entry.path) },
-                onSignApk = { vm.openApkSignDialog(dialog.entry.path, dialog.entry.name) },
-                onOptimizeApk = { strip -> vm.optimizeApk(dialog.entry.path, stripSignatures = strip) },
-                onInspect = { vm.inspectApk(dialog.entry.path) },
-                onOpenHex = { vm.openInHexEditor(dialog.entry) },
-                onProperties = { vm.openProperties(dialog.entry) }
+                onOpenSelected = { selectedNames ->
+                    vm.openApkDexSelection(dialog.apkPath, selectedNames)
+                }
             )
+            is ActiveDialog.ApkUpdatedInstall -> ApkUpdatedInstallDialog(
+                apkName = dialog.apkFile.name,
+                bakName = dialog.bakFile?.name,
+                signed = dialog.signed,
+                savedToFallbackCopy = dialog.savedToFallbackCopy,
+                onDismiss = { vm.dismissDialog() },
+                onInstall = {
+                    val installEntry = FileEntry(
+                        id = dialog.apkFile.absolutePath,
+                        name = dialog.apkFile.name,
+                        path = dialog.apkFile.absolutePath,
+                        isDirectory = false,
+                        sizeBytes = dialog.apkFile.length(),
+                        lastModified = dialog.apkFile.lastModified(),
+                        category = FileCategory.APK
+                    )
+                    if (com.example.data.SplitApkConverter.isSplitBundle(dialog.apkFile.name)) {
+                        vm.installSplitBundle(installEntry)
+                    } else {
+                        vm.installApk(installEntry)
+                    }
+                },
+                onOpenFolder = if (dialog.savedToFallbackCopy) {
+                    {
+                        vm.dismissDialog()
+                        vm.dismissOverlaysToRoot()
+                        dialog.apkFile.parent?.let { parentPath ->
+                            vm.navigateTo(state.activePane, VfsLocation.Local(parentPath))
+                        }
+                    }
+                } else null
+            )
+            is ActiveDialog.ApkChoice -> {
+                val targetApkPath = if (dialog.entry.isFromArchive && dialog.entry.archivePath != null) {
+                    "${dialog.entry.archivePath}!/${dialog.entry.archiveEntryPath ?: dialog.entry.name}"
+                } else {
+                    dialog.entry.path
+                }
+                ApkChoiceDialog(
+                    entry = dialog.entry,
+                    onDismiss = { vm.dismissDialog() },
+                    onInstallApk = { vm.installApk(dialog.entry) },
+                    onAskAi = { vm.openAiWithEntry(dialog.entry) },
+                    onBrowseZip = {
+                        vm.dismissDialog()
+                        vm.browseApkContents(dialog.entry.path)
+                    },
+                    onOpenDexPlus = { vm.openApkDex(targetApkPath) },
+                    onOpenArsc = { vm.openApkArsc(targetApkPath) },
+                    onOpenAxml = { vm.openApkManifest(targetApkPath) },
+                    onSignApk = { vm.openApkSignDialog(targetApkPath, dialog.entry.name) },
+                    onOptimizeApk = { strip -> vm.optimizeApk(targetApkPath, stripSignatures = strip) },
+                    onInspect = { vm.inspectApk(targetApkPath) },
+                    onOpenHex = { vm.openInHexEditor(dialog.entry) },
+                    onProperties = { vm.openProperties(dialog.entry) },
+                    onConvertSplitToApk = { vm.convertSplitBundleToApk(dialog.entry) },
+                    onInstallSplitBundle = { vm.installSplitBundle(dialog.entry) }
+                )
+            }
             is ActiveDialog.ApkSign -> ApkSignDialog(
                 apkName = dialog.apkName,
                 savedKeystores = dialog.keystores,
+                defaultKeystoreName = state.defaultKeystoreName,
                 onDismiss = { vm.dismissDialog() },
                 onManageKeys = {
                     vm.dismissDialog()
                     vm.openKeystoreManager()
+                },
+                onSignWithTempKey = { outName ->
+                    vm.signApkWithTempKey(dialog.apkPath, outName)
                 },
                 onConfirmSign = { ks, pass, alias, outName ->
                     vm.signApkWithKeystore(dialog.apkPath, ks, pass, alias, outName)
@@ -796,7 +1059,10 @@ fun DualDexApp(vm: DualDexViewModel = viewModel()) {
                 },
                 onPermissions = { vm.openPermissionsDialog(dialog.entry) },
                 onProperties = { vm.openProperties(dialog.entry) },
-                onDelete = { vm.openDialog(ActiveDialog.DeleteConfirm(listOf(dialog.entry))) }
+                onDelete = { vm.openDialog(ActiveDialog.DeleteConfirm(listOf(dialog.entry))) },
+                onRestoreBak = { vm.restoreFromBak(dialog.entry) },
+                onSwapBak = { vm.swapWithBak(dialog.entry) },
+                onCompareBak = { vm.compareWithBak(dialog.entry.path) }
             )
             is ActiveDialog.BatchActions -> BatchActionsDialog(
                 entries = dialog.entries,

@@ -69,7 +69,8 @@ object ApkInspector {
                     appLabel = runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(appLabel)
                     minSdk = appInfo.minSdkVersion
                     targetSdk = appInfo.targetSdkVersion
-                    icon = runCatching { pm.getApplicationIcon(appInfo).toBitmapSafe(128) }.getOrNull()
+                    icon = runCatching { appInfo.loadIcon(pm).toBitmapSafe(128) }.getOrNull()
+                        ?: runCatching { pm.getApplicationIcon(appInfo).toBitmapSafe(128) }.getOrNull()
                 }
                 permissions = pkgInfo.requestedPermissions?.toList()?.sorted() ?: emptyList()
                 signatures = extractSignatureDigests(pkgInfo)
@@ -116,7 +117,8 @@ object ApkInspector {
                         versionName = selfInfo.versionName ?: "1.0",
                         apkPath = selfApp.sourceDir,
                         apkSize = File(selfApp.sourceDir).length(),
-                        icon = runCatching { pm.getApplicationIcon(selfApp).toBitmapSafe(96) }.getOrNull(),
+                        icon = runCatching { selfApp.loadIcon(pm).toBitmapSafe(96) }.getOrNull()
+                            ?: runCatching { pm.getApplicationIcon(selfApp).toBitmapSafe(96) }.getOrNull(),
                         isSystem = false
                     )
                 }
@@ -142,7 +144,9 @@ object ApkInspector {
                             versionName = info.versionName ?: "—",
                             apkPath = appInfo.sourceDir,
                             apkSize = apkFile.length(),
-                            icon = runCatching { pm.getApplicationIcon(appInfo).toBitmapSafe(96) }.getOrNull(),
+                            icon = runCatching { ri.loadIcon(pm).toBitmapSafe(96) }.getOrNull()
+                                ?: runCatching { appInfo.loadIcon(pm).toBitmapSafe(96) }.getOrNull()
+                                ?: runCatching { pm.getApplicationIcon(appInfo).toBitmapSafe(96) }.getOrNull(),
                             isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
                         )
                     }

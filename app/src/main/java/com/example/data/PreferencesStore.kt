@@ -7,6 +7,7 @@ import com.example.model.FileCategory
 import com.example.model.RecentFileItem
 import com.example.model.SortField
 import com.example.ui.theme.ThemeMode
+import com.example.ui.theme.ThemeStyle
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -27,6 +28,16 @@ class PreferencesStore(context: Context) {
 
     fun saveThemeMode(mode: ThemeMode) {
         prefs.edit().putString("theme_mode", mode.name).apply()
+    }
+
+    fun loadThemeStyle(): ThemeStyle {
+        val raw = prefs.getString("theme_style", ThemeStyle.DUALDEX.name)
+        return runCatching { ThemeStyle.valueOf(raw ?: ThemeStyle.DUALDEX.name) }
+            .getOrDefault(ThemeStyle.DUALDEX)
+    }
+
+    fun saveThemeStyle(style: ThemeStyle) {
+        prefs.edit().putString("theme_style", style.name).apply()
     }
 
     fun loadShowHidden(): Boolean = prefs.getBoolean("show_hidden", true)
@@ -51,6 +62,26 @@ class PreferencesStore(context: Context) {
 
     fun saveEditorFontSize(sizeSp: Float) {
         prefs.edit().putFloat("editor_font_size", sizeSp.coerceIn(9f, 24f)).apply()
+    }
+
+    fun hasAskedNotificationPerm(): Boolean = prefs.getBoolean("asked_notif_perm", false)
+
+    fun setAskedNotificationPerm(asked: Boolean) {
+        prefs.edit().putBoolean("asked_notif_perm", asked).apply()
+    }
+
+    fun loadAiReasoningLevel(): String = prefs.getString("ai_reasoning_level", "SMART") ?: "SMART"
+
+    fun saveAiReasoningLevel(level: String) {
+        prefs.edit().putString("ai_reasoning_level", level).apply()
+    }
+
+    fun loadDefaultKeystore(): String? = prefs.getString("default_keystore", null)
+
+    fun saveDefaultKeystore(fileName: String?) {
+        prefs.edit().apply {
+            if (fileName.isNullOrBlank()) remove("default_keystore") else putString("default_keystore", fileName)
+        }.apply()
     }
 
     fun loadSortField(): SortField {
@@ -144,5 +175,20 @@ class PreferencesStore(context: Context) {
             })
         }
         prefs.edit().putString("saf_mounts", arr.toString()).apply()
+    }
+
+    fun loadSearchHistory(): List<String> {
+        val json = prefs.getString("search_history", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(json)
+            List(arr.length()) { idx -> arr.optString(idx) }
+                .filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveSearchHistory(queries: List<String>) {
+        val arr = JSONArray()
+        queries.distinct().take(10).forEach { arr.put(it) }
+        prefs.edit().putString("search_history", arr.toString()).apply()
     }
 }

@@ -27,12 +27,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -67,6 +71,9 @@ import com.example.R
 import com.example.data.FileRepository
 import com.example.model.ApkDetails
 import com.example.model.InstalledAppSummary
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
+import com.example.ui.components.ApkIconCache
 import com.example.ui.theme.JetBrainsMonoFont
 import com.example.ui.theme.LocalDualDexColors
 
@@ -85,7 +92,9 @@ fun ApkInspectorScreen(
     onOpenHex: () -> Unit,
     onCopyToPane: () -> Unit,
     onCopyDigest: (String) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    lastExportedApkName: String? = null,
+    onOpenExtractedFolder: () -> Unit = {}
 ) {
     val ext = LocalDualDexColors.current
     val clipboard = LocalClipboardManager.current
@@ -121,6 +130,9 @@ fun ApkInspectorScreen(
             IconButton(onClick = onAskAi, modifier = Modifier.testTag("apk_ask_ai_button")) {
                 Icon(Icons.Filled.AutoAwesome, "Ask AI RE Expert", tint = ext.activePaneBorder)
             }
+            IconButton(onClick = onOpenExtractedFolder, modifier = Modifier.testTag("apk_open_apks_folder_button")) {
+                Icon(Icons.Filled.FolderOpen, "Open DualDex/apks/", tint = ext.folderColor)
+            }
             IconButton(onClick = onOpenHex) {
                 Icon(Icons.Filled.Memory, "Open in Hex", tint = ext.hexColor)
             }
@@ -133,9 +145,21 @@ fun ApkInspectorScreen(
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (details.icon != null) {
+                    val ctx = LocalContext.current
+                    var cachedIcon by remember(details.apkPath, details.icon) {
+                        mutableStateOf(
+                            details.icon?.asImageBitmap()
+                                ?: ApkIconCache.getCached(details.apkPath, details.apkSize, 0L)
+                        )
+                    }
+                    LaunchedEffect(details.apkPath) {
+                        if (cachedIcon == null) {
+                            cachedIcon = ApkIconCache.loadApkIcon(ctx, details.apkPath, details.apkSize, 0L)
+                        }
+                    }
+                    if (cachedIcon != null) {
                         Image(
-                            bitmap = details.icon.asImageBitmap(),
+                            bitmap = cachedIcon!!,
                             contentDescription = details.appLabel,
                             modifier = Modifier
                                 .size(54.dp)
@@ -196,6 +220,17 @@ fun ApkInspectorScreen(
                     }
                 }
 
+                AnimatedVisibility(visible = lastExportedApkName != null) {
+                    Column {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        ExtractedApkBanner(
+                            fileName = lastExportedApkName.orEmpty(),
+                            buttonTestTag = "apk_open_extracted_folder_button",
+                            onOpenFolder = onOpenExtractedFolder
+                        )
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(8.dp))
 
                 // MT Manager-style APK quick tool chips
@@ -203,9 +238,11 @@ fun ApkInspectorScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    ApkToolChip("Dex+", ext.apkColor) {
-                        val firstDex = details.entryStats.dexSummary.firstOrNull()?.name ?: "classes.dex"
-                        onOpenDexEntry(firstDex)
+                    ApkToolChip(
+                        if (details.entryStats.dexSummary.size > 1) "Dex+ (${details.entryStats.dexSummary.size})" else "Dex+",
+                        ext.apkColor
+                    ) {
+                        onOpenDexEntry("")
                     }
                     ApkToolChip("ARSC+", ext.folderColor, onOpenArsc)
                     ApkToolChip("AXML", ext.activePaneBorder, onOpenAxml)
@@ -314,6 +351,19 @@ fun ApkInspectorScreen(
                             Text("No root DEX headers found in this APK.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     } else {
+                        if (details.entryStats.dexSummary.size > 1) {
+                            item {
+                                Button(
+                                    onClick = { onOpenDexEntry("") },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ext.activePaneBorder),
+                                    modifier = Modifier.fillMaxWidth().testTag("inspector_multi_dex_button")
+                                ) {
+                                    Icon(Icons.Filled.Android, null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Select / Open All ${details.entryStats.dexSummary.size} DEX Files")
+                                }
+                            }
+                        }
                         items(details.entryStats.dexSummary) { dex ->
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -406,7 +456,9 @@ fun InstalledAppsScreen(
     apps: List<InstalledAppSummary>,
     onInspect: (InstalledAppSummary) -> Unit,
     onExportApk: (InstalledAppSummary) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    lastExportedApkName: String? = null,
+    onOpenExtractedFolder: () -> Unit = {}
 ) {
     val ext = LocalDualDexColors.current
     var query by remember { mutableStateOf("") }
@@ -435,10 +487,22 @@ fun InstalledAppsScreen(
                 .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onClose) {
+            IconButton(onClick = onClose, modifier = Modifier.testTag("installed_apps_back_button")) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.cd_close))
             }
-            Text("Installed APKs (${filtered.size})", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Installed APKs (${filtered.size})",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            IconButton(
+                onClick = onOpenExtractedFolder,
+                modifier = Modifier.testTag("installed_apps_open_folder_button")
+            ) {
+                Icon(Icons.Filled.FolderOpen, "Open DualDex/apks/", tint = ext.folderColor)
+            }
         }
 
         OutlinedTextField(
@@ -451,6 +515,16 @@ fun InstalledAppsScreen(
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         )
 
+        AnimatedVisibility(visible = lastExportedApkName != null) {
+            Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                ExtractedApkBanner(
+                    fileName = lastExportedApkName.orEmpty(),
+                    buttonTestTag = "installed_apps_open_extracted_button",
+                    onOpenFolder = onOpenExtractedFolder
+                )
+            }
+        }
+
         LazyColumn(modifier = Modifier.weight(1f)) {
             items(filtered, key = { it.packageName }) { app ->
                 Row(
@@ -460,9 +534,21 @@ fun InstalledAppsScreen(
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (app.icon != null) {
+                    val rowCtx = LocalContext.current
+                    var rowIcon by remember(app.apkPath, app.icon) {
+                        mutableStateOf(
+                            app.icon?.asImageBitmap()
+                                ?: ApkIconCache.getCached(app.apkPath, app.apkSize, 0L)
+                        )
+                    }
+                    LaunchedEffect(app.apkPath) {
+                        if (rowIcon == null) {
+                            rowIcon = ApkIconCache.loadApkIcon(rowCtx, app.apkPath, app.apkSize, 0L)
+                        }
+                    }
+                    if (rowIcon != null) {
                         Image(
-                            bitmap = app.icon.asImageBitmap(),
+                            bitmap = rowIcon!!,
                             contentDescription = app.label,
                             modifier = Modifier.size(40.dp).clip(RoundedCornerShape(8.dp))
                         )
@@ -522,5 +608,65 @@ private fun ApkToolChip(
             color = tint,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
         )
+    }
+}
+
+@Composable
+private fun ExtractedApkBanner(
+    fileName: String,
+    buttonTestTag: String,
+    onOpenFolder: () -> Unit
+) {
+    val ext = LocalDualDexColors.current
+    Surface(
+        color = ext.apkColor.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Filled.CheckCircle,
+                contentDescription = null,
+                tint = ext.apkColor,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Extracted to DualDex/apks/",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = ext.apkColor
+                )
+                Text(
+                    text = fileName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            TextButton(
+                onClick = onOpenFolder,
+                modifier = Modifier.testTag(buttonTestTag)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.FolderOpen,
+                    contentDescription = null,
+                    tint = ext.activePaneBorder,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "Open Folder",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = ext.activePaneBorder
+                )
+            }
+        }
     }
 }

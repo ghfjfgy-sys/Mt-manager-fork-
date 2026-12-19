@@ -3,8 +3,10 @@ package com.example
 import androidx.test.core.app.ApplicationProvider
 import com.example.AppCheckConfig
 import com.example.data.AiAssistant
+import com.example.data.AiReasoningLevel
 import com.example.data.DualDexDirs
 import com.example.data.RecycleItem
+import com.example.data.SamsungCscHelper
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -131,5 +133,74 @@ class AiAndPopupTest {
         } finally {
             tempRecycle.deleteRecursively()
         }
+    }
+
+    @Test
+    fun parseToolCalls_extractsInspectionToolsAndStripsFromDisplay() {
+        val raw = """
+            Let me check that directory first.
+            <<<DUALDEX_TOOL
+            {"tool":"list_dir","path":"/storage/emulated/0/Download"}
+            >>>
+            <<<DUALDEX_TOOL
+            {"tool":"read_file","path":"/storage/emulated/0/Download/test.smali","max_chars":8000}
+            >>>
+        """.trimIndent()
+        val tools = AiAssistant.parseToolCalls(raw)
+        assertEquals(2, tools.size)
+        assertEquals("list_dir", tools[0].tool)
+        assertEquals("/storage/emulated/0/Download", tools[0].path)
+        assertEquals("read_file", tools[1].tool)
+        assertEquals(8000, tools[1].maxChars)
+
+        val display = AiAssistant.stripControlBlocksForDisplay(raw)
+        assertTrue(display.contains("Let me check that directory first."))
+        assertFalse(display.contains("DUALDEX_TOOL"))
+        assertFalse(display.contains("list_dir"))
+    }
+
+    @Test
+    fun aiDeviceContext_andReasoningLevels_areDynamicAndOrdered() {
+        val ctxLine = AiAssistant.deviceContextLine()
+        assertTrue(ctxLine.contains("Android"))
+        assertTrue(ctxLine.contains("API"))
+        assertEquals(AiReasoningLevel.SMART, AiReasoningLevel.fromName("unknown"))
+        assertEquals(AiReasoningLevel.DEEP, AiReasoningLevel.fromName("DEEP"))
+        assertEquals(AiReasoningLevel.FAST, AiReasoningLevel.fromName("fast"))
+    }
+
+    @Test
+    fun aiCombinedOutput_separatesToolCallsActionsAndCleanText() {
+        val raw = """
+            Inspecting project first and preparing your Android 17 patch.
+            <<<DUALDEX_TOOL
+            {"tool":"inspect_apk","path":"/storage/emulated/0/Download/sample.apk"}
+            >>>
+            <<<DUALDEX_ACTION
+            {"action":"patch_apk_sdk","path":"/storage/emulated/0/Download/sample.apk","target_sdk":37,"description":"Update targetSdk to API 37"}
+            >>>
+            <<<DUALDEX_ACTION
+            {"action":"create_file","path":"/storage/emulated/0/DualDex/notes.txt","content":"hello","description":"Save notes"}
+            >>>
+        """.trimIndent()
+        assertEquals(1, AiAssistant.parseToolCalls(raw).size)
+        val actions = AiAssistant.parseActionBlocks(raw)
+        assertEquals(2, actions.size)
+        assertEquals(37, actions[0].targetSdk)
+        assertEquals("create_file", actions[1].actionType)
+        val clean = AiAssistant.stripControlBlocksForDisplay(raw)
+        assertTrue(clean.contains("Android 17"))
+        assertFalse(clean.contains("DUALDEX_TOOL"))
+        assertFalse(clean.contains("DUALDEX_ACTION"))
+    }
+
+    @Test
+    fun samsungCscHelper_buildsValidAtAndWirelessAdbCommands() {
+        val at = SamsungCscHelper.buildAtCommands("xsg")
+        assertTrue(at.any { it.second == "AT+PRECONFG=1,0" })
+        assertTrue(at.any { it.second == "AT+PRECONFG=2,XSG" })
+        val adb = SamsungCscHelper.buildWirelessAdbCommands()
+        assertTrue(adb.any { it.second.contains("adb pair") })
+        assertTrue(adb.any { it.second.contains("getenforce") })
     }
 }

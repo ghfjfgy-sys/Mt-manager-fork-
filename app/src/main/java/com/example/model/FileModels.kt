@@ -224,6 +224,24 @@ data class DexFileInfo(
     val classDefsSize: Int
 )
 
+data class DexEntrySummary(
+    val name: String,
+    val sizeBytes: Long
+)
+
+data class DexSliceData(
+    val name: String,
+    val bytes: ByteArray
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is DexSliceData) return false
+        return name == other.name && bytes.contentEquals(other.bytes)
+    }
+
+    override fun hashCode(): Int = 31 * name.hashCode() + bytes.contentHashCode()
+}
+
 data class ApkDetails(
     val appLabel: String,
     val packageName: String,
@@ -277,7 +295,8 @@ data class SearchResultItem(
     val matchPreview: String? = null,
     val isInsideArchive: Boolean = false,
     val archivePath: String? = null,
-    val archiveEntryPath: String? = null
+    val archiveEntryPath: String? = null,
+    val matchKind: String? = null
 )
 
 enum class DiffType { SAME, ADDED, REMOVED }
@@ -330,7 +349,14 @@ sealed class ActiveOverlay {
         val height: Int
     ) : ActiveOverlay()
     data class InstalledApps(val apps: List<InstalledAppSummary>) : ActiveOverlay()
-    data class DexTools(val sourcePath: String, val fileName: String, val bytes: ByteArray) : ActiveOverlay()
+    data class DexTools(
+        val sourcePath: String,
+        val fileName: String,
+        val bytes: ByteArray,
+        val multiDexEntries: List<DexSliceData> = emptyList(),
+        val availableApkDexNames: List<String> = emptyList(),
+        val apkPath: String? = null
+    ) : ActiveOverlay()
     data class ArscEditor(val sourcePath: String, val fileName: String, val bytes: ByteArray) : ActiveOverlay()
     data class AxmlEditor(val sourcePath: String, val fileName: String, val bytes: ByteArray) : ActiveOverlay()
     data class SmaliStudio(val title: String, val initialSmali: String, val sourcePath: String? = null) : ActiveOverlay()
@@ -342,4 +368,5 @@ sealed class ActiveOverlay {
     data object DeviceInfo : ActiveOverlay()
     data object LogObserver : ActiveOverlay()
     data object RecycleBin : ActiveOverlay()
+    data object SecretCodes : ActiveOverlay()
 }

@@ -93,6 +93,7 @@ import com.example.data.FileRepository
 import com.example.data.SyntaxHighlighter
 import com.example.model.CodeLanguage
 import com.example.model.EditorDocument
+import com.example.ui.components.ApkSaveChangesDialog
 import com.example.ui.theme.JetBrainsMonoFont
 import com.example.ui.theme.LocalDualDexColors
 import kotlinx.coroutines.launch
@@ -133,7 +134,10 @@ fun CodeEditorScreen(
     onPrettyPrintJson: () -> Unit,
     onOpenHex: () -> Unit,
     onAskAi: () -> Unit = {},
+    onCompareBak: () -> Unit = {},
+    onRestoreBak: () -> Unit = {},
     onSave: () -> Unit,
+    onSaveArchiveAndSign: (signApk: Boolean) -> Unit = { _ -> onSave() },
     onClose: () -> Unit
 ) {
     val ext = LocalDualDexColors.current
@@ -156,12 +160,20 @@ fun CodeEditorScreen(
     var caseSensitive by remember { mutableStateOf(false) }
     var activeMatchIdx by remember { mutableIntStateOf(0) }
     var showDiscardConfirm by remember { mutableStateOf(false) }
+    var showArchiveSavePrompt by remember { mutableStateOf<Boolean?>(null) } // true=exiting, false=save icon
     var showGoToLine by remember { mutableStateOf(false) }
     var showLangMenu by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
 
+    val isArchiveTarget = doc.isArchiveEntry && doc.archivePath != null
+    val isApkTarget = isArchiveTarget && (doc.archivePath?.endsWith(".apk", ignoreCase = true) == true)
+
     val handleBack: () -> Unit = {
-        if (doc.isDirty) showDiscardConfirm = true else onClose()
+        when {
+            doc.isDirty && isArchiveTarget -> showArchiveSavePrompt = true
+            doc.isDirty -> showDiscardConfirm = true
+            else -> onClose()
+        }
     }
     BackHandler(onBack = handleBack)
 
@@ -389,7 +401,10 @@ fun CodeEditorScreen(
                 )
             }
             IconButton(
-                onClick = onSave,
+                onClick = {
+                    if (isApkTarget) showArchiveSavePrompt = false
+                    else onSave()
+                },
                 enabled = !doc.isReadOnly,
                 modifier = Modifier.testTag("editor_save_button")
             ) {
@@ -444,6 +459,24 @@ fun CodeEditorScreen(
                         text = { Text("Open in Hex Editor") },
                         onClick = { showMoreMenu = false; onOpenHex() }
                     )
+                    val hasBak = remember(doc.sourcePath, doc.isDirty) {
+                        !doc.isReadOnly && runCatching {
+                            FileRepository.bakFileFor(java.io.File(doc.sourcePath)).exists()
+                        }.getOrDefault(false)
+                    }
+                    if (hasBak) {
+                        HorizontalDivider(color = ext.borderSubtle)
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Filled.FindReplace, null, tint = ext.codeColor, modifier = Modifier.size(18.dp)) },
+                            text = { Text("Compare with .bak") },
+                            onClick = { showMoreMenu = false; onCompareBak() }
+                        )
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Undo, null, tint = ext.folderColor, modifier = Modifier.size(18.dp)) },
+                            text = { Text("Restore from .bak") },
+                            onClick = { showMoreMenu = false; onRestoreBak() }
+                        )
+                    }
                 }
             }
         }
@@ -752,6 +785,31 @@ fun CodeEditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showGoToLine = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    showArchiveSavePrompt?.let { isExiting ->
+        val apkName = doc.archivePath?.let { java.io.File(it).name } ?: "archive.apk"
+        ApkSaveChangesDialog(
+            entryName = doc.title,
+            apkName = apkName,
+            isApk = isApkTarget,
+            isExiting = isExiting,
+            onDismiss = { showArchiveSavePrompt = null },
+            onSaveOnly = {
+                showArchiveSavePrompt = null
+                onSaveArchiveAndSign(false)
+                if (isExiting) onClose()
+            },
+            onSaveAndSign = {
+                showArchiveSavePrompt = null
+                onSaveArchiveAndSign(true)
+                if (isExiting) onClose()
+            },
+            onDiscard = {
+                showArchiveSavePrompt = null
+                onClose()
             }
         )
     }
