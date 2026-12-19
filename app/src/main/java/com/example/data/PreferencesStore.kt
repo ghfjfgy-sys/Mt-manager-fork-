@@ -76,6 +76,18 @@ class PreferencesStore(context: Context) {
         prefs.edit().putString("ai_reasoning_level", level).apply()
     }
 
+    fun loadAiAutoContinue(): Boolean = prefs.getBoolean("ai_auto_continue", true)
+
+    fun saveAiAutoContinue(enabled: Boolean) {
+        prefs.edit().putBoolean("ai_auto_continue", enabled).apply()
+    }
+
+    fun loadAiAutoApplyAndContinue(): Boolean = prefs.getBoolean("ai_auto_apply_continue", false)
+
+    fun saveAiAutoApplyAndContinue(enabled: Boolean) {
+        prefs.edit().putBoolean("ai_auto_apply_continue", enabled).apply()
+    }
+
     fun loadDefaultKeystore(): String? = prefs.getString("default_keystore", null)
 
     fun saveDefaultKeystore(fileName: String?) {

@@ -10,8 +10,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AiAssistant
 import com.example.data.AiChatMessage
+import com.example.data.AiChatSession
 import com.example.data.AiProposedAction
 import com.example.data.AiReasoningLevel
+import com.example.data.AiSessionStore
 import com.example.data.AiToolCall
 import com.example.data.ApkInspector
 import com.example.data.ApkToolkit
@@ -127,11 +129,16 @@ data class DualDexUiState(
     val shizukuModeEnabled: Boolean = true,
     val activeMountPoint: String? = null,
     val activeMountIsRw: Boolean = true,
+    val aiSessions: List<AiChatSession> = emptyList(),
+    val activeAiSessionId: String = "",
     val aiMessages: List<AiChatMessage> = emptyList(),
     val aiStreamingText: String? = null,
     val aiStreamingStatus: String? = null,
     val aiIsBusy: Boolean = false,
     val aiReasoningLevel: AiReasoningLevel = AiReasoningLevel.SMART,
+    val aiAutoContinue: Boolean = true,
+    val aiAutoApplyAndContinue: Boolean = false,
+    val aiContinueRound: Int = 0,
     val aiContextLabel: String? = null,
     val aiContextBody: String? = null,
     val lastExportedApkName: String? = null,
@@ -139,6 +146,8 @@ data class DualDexUiState(
 ) {
     val focusedPane: PaneState get() = if (activePane == PaneSide.LEFT) leftPane else rightPane
     val oppositePane: PaneState get() = if (activePane == PaneSide.LEFT) rightPane else leftPane
+    val activeAiSessionTitle: String
+        get() = aiSessions.firstOrNull { it.id == activeAiSessionId }?.title ?: "New Chat"
 }
 
 class DualDexViewModel(application: Application) : AndroidViewModel(application) {
@@ -171,6 +180,8 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
             rootModeEnabled = prefs.loadRootMode(),
             shizukuModeEnabled = prefs.loadShizukuMode(),
             aiReasoningLevel = AiReasoningLevel.fromName(prefs.loadAiReasoningLevel()),
+            aiAutoContinue = prefs.loadAiAutoContinue(),
+            aiAutoApplyAndContinue = prefs.loadAiAutoApplyAndContinue(),
             defaultKeystoreName = prefs.loadDefaultKeystore(),
             searchHistory = prefs.loadSearchHistory()
         )
@@ -179,6 +190,9 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages = _messages.asSharedFlow()
+
+    private val aiSessionsFile = File(application.filesDir, "ai_chat_sessions.json")
+    private var aiAgentJob: Job? = null
 
     private val overlayBackStack = ArrayDeque<ActiveOverlay>()
 
@@ -238,11 +252,17 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                     BookmarkItem("Download", File(initialStoragePath, "Download").absolutePath)
                 ).also { prefs.saveBookmarks(it) }
             }
+            val loadedSessions = AiSessionStore.loadSessions(aiSessionsFile)
+            val initialSessions = loadedSessions.ifEmpty { listOf(AiSessionStore.createEmptySession()) }
+            val activeSession = initialSessions.first()
             _uiState.update {
                 it.copy(
                     mounts = mounts,
                     bookmarks = savedBookmarks,
-                    rootAvailable = hasRoot
+                    rootAvailable = hasRoot,
+                    aiSessions = initialSessions,
+                    activeAiSessionId = activeSession.id,
+                    aiMessages = activeSession.messages
                 )
             }
             refreshPane(PaneSide.LEFT)
@@ -2703,8 +2723,138 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(aiContextLabel = null, aiContextBody = null) }
     }
 
+    private fun syncAndSaveActiveSession() {
+        val state = _uiState.value
+        val curId = state.activeAiSessionId.ifBlank {
+            val fresh = AiSessionStore.createEmptySession()
+            _uiState.update { it.copy(activeAiSessionId = fresh.id, aiSessions = listOf(fresh) + it.aiSessions) }
+            fresh.id
+        }
+        val now = System.currentTimeMillis()
+        val msgs = state.aiMessages
+        val updatedList = state.aiSessions.map { s ->
+            if (s.id == curId) {
+                val derived = if (s.title == "New Chat" || s.title.isBlank()) {
+                    AiSessionStore.deriveTitle(msgs, "New Chat")
+                } else s.title
+                s.copy(
+                    title = derived,
+                    updatedAt = if (msgs.isNotEmpty()) now else s.updatedAt,
+                    messages = msgs
+                )
+            } else s
+        }.let { list ->
+            if (list.any { it.id == curId }) list
+            else listOf(
+                AiChatSession(
+                    id = curId,
+                    title = AiSessionStore.deriveTitle(msgs, "New Chat"),
+                    createdAt = now,
+                    updatedAt = now,
+                    messages = msgs
+                )
+            ) + list
+        }
+        _uiState.update { it.copy(aiSessions = updatedList) }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            AiSessionStore.saveSessions(aiSessionsFile, updatedList)
+        }
+    }
+
+    fun newAiChat() {
+        aiAgentJob?.cancel()
+        aiAgentJob = null
+        syncAndSaveActiveSession()
+        val fresh = AiSessionStore.createEmptySession()
+        val cleanedExisting = _uiState.value.aiSessions.filter { it.messages.isNotEmpty() }
+        val nextSessions = listOf(fresh) + cleanedExisting
+        _uiState.update {
+            it.copy(
+                aiSessions = nextSessions,
+                activeAiSessionId = fresh.id,
+                aiMessages = emptyList(),
+                aiStreamingText = null,
+                aiStreamingStatus = null,
+                aiIsBusy = false,
+                aiContinueRound = 0
+            )
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            AiSessionStore.saveSessions(aiSessionsFile, nextSessions)
+        }
+    }
+
+    fun switchAiSession(sessionId: String) {
+        if (sessionId == _uiState.value.activeAiSessionId) return
+        aiAgentJob?.cancel()
+        aiAgentJob = null
+        syncAndSaveActiveSession()
+        val target = _uiState.value.aiSessions.firstOrNull { it.id == sessionId } ?: return
+        _uiState.update {
+            it.copy(
+                activeAiSessionId = target.id,
+                aiMessages = target.messages,
+                aiStreamingText = null,
+                aiStreamingStatus = null,
+                aiIsBusy = false,
+                aiContinueRound = 0
+            )
+        }
+    }
+
+    fun deleteAiSession(sessionId: String) {
+        val state = _uiState.value
+        val deletingActive = sessionId == state.activeAiSessionId
+        if (deletingActive) {
+            aiAgentJob?.cancel()
+            aiAgentJob = null
+        }
+        val remaining = state.aiSessions.filterNot { it.id == sessionId }
+        val nextSessions = remaining.ifEmpty { listOf(AiSessionStore.createEmptySession()) }
+        val nextActive = if (deletingActive) nextSessions.first() else {
+            nextSessions.firstOrNull { it.id == state.activeAiSessionId } ?: nextSessions.first()
+        }
+        _uiState.update {
+            it.copy(
+                aiSessions = nextSessions,
+                activeAiSessionId = nextActive.id,
+                aiMessages = if (deletingActive) nextActive.messages else it.aiMessages,
+                aiStreamingText = if (deletingActive) null else it.aiStreamingText,
+                aiStreamingStatus = if (deletingActive) null else it.aiStreamingStatus,
+                aiIsBusy = if (deletingActive) false else it.aiIsBusy,
+                aiContinueRound = if (deletingActive) 0 else it.aiContinueRound
+            )
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            AiSessionStore.saveSessions(aiSessionsFile, nextSessions)
+        }
+        toast("Chat deleted")
+    }
+
+    fun deleteAllAiChats() {
+        aiAgentJob?.cancel()
+        aiAgentJob = null
+        val fresh = AiSessionStore.createEmptySession()
+        val nextSessions = listOf(fresh)
+        _uiState.update {
+            it.copy(
+                aiSessions = nextSessions,
+                activeAiSessionId = fresh.id,
+                aiMessages = emptyList(),
+                aiStreamingText = null,
+                aiStreamingStatus = null,
+                aiIsBusy = false,
+                aiContinueRound = 0
+            )
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            AiSessionStore.saveSessions(aiSessionsFile, nextSessions)
+        }
+        toast("All chats cleared")
+    }
+
     fun clearAiChat() {
-        _uiState.update { it.copy(aiMessages = emptyList(), aiStreamingText = null) }
+        deleteAiSession(_uiState.value.activeAiSessionId)
     }
 
     fun hasAskedNotificationPerm(): Boolean = prefs.hasAskedNotificationPerm()
@@ -2717,17 +2867,64 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         toast("AI mode: ${level.label}")
     }
 
+    fun setAiAutoContinue(enabled: Boolean) {
+        prefs.saveAiAutoContinue(enabled)
+        _uiState.update { it.copy(aiAutoContinue = enabled) }
+        toast(if (enabled) "Auto-continue ON: AI will finish all phases" else "Auto-continue OFF")
+    }
+
+    fun setAiAutoApplyAndContinue(enabled: Boolean) {
+        prefs.saveAiAutoApplyAndContinue(enabled)
+        _uiState.update {
+            it.copy(
+                aiAutoApplyAndContinue = enabled,
+                aiAutoContinue = if (enabled) true else it.aiAutoContinue
+            )
+        }
+        if (enabled) prefs.saveAiAutoContinue(true)
+        toast(
+            if (enabled) "Auto-Apply & Continue ON: AI builds end-to-end automatically"
+            else "Auto-Apply OFF: review cards before applying"
+        )
+    }
+
+    fun enableAutoApplyAndRunMessage(messageId: String, actions: List<AiProposedAction>) {
+        setAiAutoApplyAndContinue(true)
+        applyAllAiActions(messageId, actions, forceContinueAfter = true)
+    }
+
+    fun stopAiRun() {
+        aiAgentJob?.cancel()
+        aiAgentJob = null
+        val partial = _uiState.value.aiStreamingText?.trim().orEmpty()
+        _uiState.update { state ->
+            val extra = if (partial.isNotEmpty()) {
+                val actions = AiAssistant.parseActionBlocks(partial)
+                val clean = AiAssistant.stripControlBlocksForDisplay(partial).ifBlank { partial }
+                listOf(
+                    AiChatMessage(
+                        id = "stopped_${System.currentTimeMillis()}",
+                        isUser = false,
+                        text = "$clean\n\n[Stopped by user — tap Continue if you want me to resume]",
+                        actions = actions,
+                        wantsContinue = true
+                    )
+                )
+            } else emptyList()
+            state.copy(
+                aiMessages = state.aiMessages + extra,
+                aiStreamingText = null,
+                aiStreamingStatus = null,
+                aiIsBusy = false
+            )
+        }
+        syncAndSaveActiveSession()
+        toast("AI run stopped")
+    }
+
     fun sendAiPrompt(userText: String) {
         val trimmed = userText.trim()
         if (trimmed.isEmpty() || _uiState.value.aiIsBusy) return
-        val ctx = getApplication<Application>()
-        val priorHistory = _uiState.value.aiMessages
-        val activePath = (_uiState.value.focusedPane.location as? VfsLocation.Local)?.path
-            ?: repo.workspaceDir.absolutePath
-        val oppositePath = (_uiState.value.oppositePane.location as? VfsLocation.Local)?.path.orEmpty()
-        val ctxBody = _uiState.value.aiContextBody
-        val reasoning = _uiState.value.aiReasoningLevel
-
         val userMsg = AiChatMessage(
             id = "u_${System.currentTimeMillis()}",
             isUser = true,
@@ -2736,9 +2933,86 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update {
             it.copy(
                 aiMessages = it.aiMessages + userMsg,
+                aiContinueRound = 0
+            )
+        }
+        syncAndSaveActiveSession()
+        launchAiTurn(promptCore = trimmed, continueRound = 0)
+    }
+
+    fun retryLastAiTurn() {
+        if (_uiState.value.aiIsBusy) return
+        val msgs = _uiState.value.aiMessages
+        val cleaned = msgs.dropLastWhile { it.isError }
+        _uiState.update { it.copy(aiMessages = cleaned) }
+        val lastUserIdx = cleaned.indexOfLast { it.isUser }
+        val lastModelIdx = cleaned.indexOfLast { !it.isUser && !it.isError }
+        if (lastModelIdx > lastUserIdx && lastModelIdx >= 0) {
+            continueAiTask(cleaned[lastModelIdx].continueReason.ifBlank { null })
+        } else if (lastUserIdx >= 0) {
+            launchAiTurn(
+                promptCore = cleaned[lastUserIdx].text,
+                continueRound = 0,
+                excludeLastUserFromHistory = true
+            )
+        }
+    }
+
+    fun continueAiTask(customHint: String? = null) {
+        if (_uiState.value.aiIsBusy) return
+        val nextRound = _uiState.value.aiContinueRound + 1
+        val lastModel = _uiState.value.aiMessages.lastOrNull { !it.isUser && !it.isError }
+        val appliedSummary = lastModel?.actions
+            ?.filter { it.applied }
+            ?.joinToString("\n") { act ->
+                val target = act.path.ifBlank { act.command }.ifBlank { act.description }
+                "- ${act.actionType} ($target): ${act.resultMessage ?: "applied"}"
+            }
+            .orEmpty()
+
+        val prompt = buildString {
+            appendLine("[Continuation Request — Round $nextRound]")
+            if (appliedSummary.isNotBlank()) {
+                appendLine("Executed actions results:")
+                appendLine(appliedSummary)
+                appendLine()
+            }
+            if (!customHint.isNullOrBlank()) {
+                appendLine("Hint: $customHint")
+            }
+            appendLine("Inspect existing files if needed, and immediately continue implementing ALL remaining features, physics/logic, UI, and verification until the entire user request is 100% finished. Emit complete <<<DUALDEX_ACTION blocks (plus <<<DUALDEX_CONTINUE if yet another phase remains), or confirm completion once everything is verified.")
+        }
+        launchAiTurn(promptCore = prompt, continueRound = nextRound)
+    }
+
+    private fun launchAiTurn(
+        promptCore: String,
+        continueRound: Int,
+        excludeLastUserFromHistory: Boolean = false
+    ) {
+        val ctx = getApplication<Application>()
+        val rawHistory = _uiState.value.aiMessages
+        val priorHistory = if (excludeLastUserFromHistory && rawHistory.lastOrNull()?.isUser == true) {
+            rawHistory.dropLast(1)
+        } else {
+            rawHistory
+        }
+        val activePath = (_uiState.value.focusedPane.location as? VfsLocation.Local)?.path
+            ?: repo.workspaceDir.absolutePath
+        val oppositePath = (_uiState.value.oppositePane.location as? VfsLocation.Local)?.path.orEmpty()
+        val ctxBody = _uiState.value.aiContextBody
+        val reasoning = _uiState.value.aiReasoningLevel
+
+        _uiState.update {
+            it.copy(
                 aiStreamingText = "",
-                aiStreamingStatus = "Thinking (${reasoning.label})...",
-                aiIsBusy = true
+                aiStreamingStatus = if (continueRound > 0) {
+                    "Auto-continuing phase ${continueRound + 1} (${reasoning.label})..."
+                } else {
+                    "Thinking (${reasoning.label})..."
+                },
+                aiIsBusy = true,
+                aiContinueRound = continueRound
             )
         }
 
@@ -2753,60 +3027,98 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                 appendLine(ctxBody)
                 appendLine()
             }
-            append(trimmed)
+            append(promptCore)
         }
 
-        viewModelScope.launch {
-            val result = AiAssistant.runAgentTurn(
-                history = priorHistory,
-                userPrompt = fullPrompt,
-                reasoningLevel = reasoning,
-                toolExecutor = { tc -> executeAiTool(tc, activePath) },
-                onStatus = { status ->
-                    _uiState.update { it.copy(aiStreamingStatus = status) }
-                },
-                onChunk = { accumulated ->
-                    _uiState.update { it.copy(aiStreamingText = accumulated) }
-                }
-            )
-            result.onSuccess { (cleanText, actions, trace) ->
-                val modelMsg = AiChatMessage(
-                    id = "m_${System.currentTimeMillis()}",
-                    isUser = false,
-                    text = cleanText,
-                    actions = actions,
-                    toolTrace = trace
+        aiAgentJob?.cancel()
+        aiAgentJob = viewModelScope.launch {
+            try {
+                val result = AiAssistant.runAgentTurn(
+                    history = priorHistory,
+                    userPrompt = fullPrompt,
+                    reasoningLevel = reasoning,
+                    toolExecutor = { tc -> executeAiTool(tc, activePath) },
+                    onStatus = { status ->
+                        _uiState.update { it.copy(aiStreamingStatus = status) }
+                    },
+                    onChunk = { accumulated ->
+                        _uiState.update { it.copy(aiStreamingText = accumulated) }
+                    }
                 )
-                _uiState.update {
-                    it.copy(
-                        aiMessages = it.aiMessages + modelMsg,
-                        aiStreamingText = null,
-                        aiStreamingStatus = null,
-                        aiIsBusy = false
+                result.onSuccess { turn ->
+                    val modelMsg = AiChatMessage(
+                        id = "m_${System.currentTimeMillis()}",
+                        isUser = false,
+                        text = turn.text,
+                        actions = turn.actions,
+                        toolTrace = turn.toolTrace,
+                        wantsContinue = turn.wantsContinue,
+                        continueReason = turn.continueReason
                     )
-                }
-                DualDexNotifications.notifyComplete(
-                    ctx,
-                    DualDexNotifications.NOTIF_AI,
-                    "DualDex AI Ready",
-                    cleanText.take(140)
-                )
-            }.onFailure { err ->
-                val errMsg = AiChatMessage(
-                    id = "e_${System.currentTimeMillis()}",
-                    isUser = false,
-                    text = err.message ?: "Failed to reach Gemini AI.",
-                    isError = true
-                )
-                _uiState.update {
-                    it.copy(
-                        aiMessages = it.aiMessages + errMsg,
-                        aiStreamingText = null,
-                        aiStreamingStatus = null,
-                        aiIsBusy = false
+                    val autoApplyNow = _uiState.value.aiAutoApplyAndContinue &&
+                        turn.actions.any { isAutoApplySafe(it) }
+                    _uiState.update {
+                        it.copy(
+                            aiMessages = it.aiMessages + modelMsg,
+                            aiStreamingText = null,
+                            aiStreamingStatus = if (autoApplyNow) "Auto-applying ${turn.actions.size} action(s)..." else null,
+                            aiIsBusy = autoApplyNow
+                        )
+                    }
+                    syncAndSaveActiveSession()
+                    if (autoApplyNow) {
+                        val safeActions = turn.actions.filter { isAutoApplySafe(it) }
+                        applyAllAiActions(
+                            messageId = modelMsg.id,
+                            actions = safeActions,
+                            forceContinueAfter = turn.wantsContinue && safeActions.size == turn.actions.size,
+                            alreadyBusy = true
+                        )
+                    } else {
+                        DualDexNotifications.notifyComplete(
+                            ctx,
+                            DualDexNotifications.NOTIF_AI,
+                            "DualDex AI Ready",
+                            turn.text.take(140)
+                        )
+                    }
+                }.onFailure { err ->
+                    val errMsg = AiChatMessage(
+                        id = "e_${System.currentTimeMillis()}",
+                        isUser = false,
+                        text = err.message ?: "Failed to reach Gemini AI.",
+                        isError = true
                     )
+                    _uiState.update {
+                        it.copy(
+                            aiMessages = it.aiMessages + errMsg,
+                            aiStreamingText = null,
+                            aiStreamingStatus = null,
+                            aiIsBusy = false
+                        )
+                    }
+                    syncAndSaveActiveSession()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                _uiState.update {
+                    if (it.aiIsBusy && it.aiStreamingStatus?.startsWith("Auto-applying") != true) {
+                        it.copy(aiIsBusy = false, aiStreamingText = null, aiStreamingStatus = null)
+                    } else it
                 }
             }
+        }
+    }
+
+    private fun isAutoApplySafe(action: AiProposedAction): Boolean {
+        return when (action.actionType) {
+            "patch_apk_sdk", "sign_apk" -> false
+            "delete_file" -> {
+                val p = action.path.trim()
+                !(p == "/" || p.startsWith("/system") || p.startsWith("/vendor") || p.startsWith("/product"))
+            }
+            else -> true
         }
     }
 
@@ -2839,7 +3151,7 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                 }.getOrElse { "Error listing $target: ${it.message}" }
             }
             "read_file" -> {
-                val target = File(tc.path.ifBlank { return "Missing path" })
+                val target = resolveAiTargetFile(tc.path.ifBlank { return "Missing path" }, activePath)
                 val entry = FileEntry(
                     id = target.absolutePath,
                     name = target.name,
@@ -2872,7 +3184,7 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                 }.getOrElse { "Search failed: ${it.message}" }
             }
             "inspect_apk" -> {
-                val target = tc.path.ifBlank { return "Missing APK path" }
+                val target = resolveAiTargetFile(tc.path.ifBlank { return "Missing APK path" }, activePath).absolutePath
                 runCatching {
                     val d = ApkInspector.inspectApkFile(getApplication(), target, isInstalled = false)
                     buildString {
@@ -2892,7 +3204,8 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
                 val firstWord = cmd.substringBefore(' ').substringAfterLast('/').lowercase()
                 val allowed = setOf(
                     "ls", "cat", "head", "tail", "grep", "find", "getprop",
-                    "logcat", "uname", "df", "id", "stat", "file", "wc", "pwd", "echo"
+                    "logcat", "uname", "df", "id", "stat", "file", "wc", "pwd", "echo",
+                    "which", "du", "tree"
                 )
                 if (firstWord !in allowed) {
                     "Command '$firstWord' is not in the automatic read-only tool allowlist. Propose it as a <<<DUALDEX_ACTION run_command card for user approval."
@@ -2912,167 +3225,259 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun applyAllAiActions(messageId: String, actions: List<AiProposedAction>) {
-        actions.forEach { act ->
-            if (!act.applied && !act.dismissed) {
-                applyAiAction(messageId, act)
+    private fun resolveAiTargetFile(rawPath: String, activePath: String): File {
+        val trimmed = rawPath.trim()
+        val f = File(trimmed)
+        return if (f.isAbsolute) f else File(activePath, trimmed)
+    }
+
+    fun applyAllAiActions(
+        messageId: String,
+        actions: List<AiProposedAction>,
+        forceContinueAfter: Boolean = false,
+        alreadyBusy: Boolean = false
+    ) {
+        val pending = actions.filter { !it.applied && !it.dismissed }
+        if (pending.isEmpty()) {
+            if (alreadyBusy) {
+                _uiState.update { it.copy(aiIsBusy = false, aiStreamingStatus = null) }
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            val reports = mutableListOf<String>()
+            var openedDialog = false
+            for (act in pending) {
+                _uiState.update {
+                    it.copy(aiStreamingStatus = "Applying ${act.path.substringAfterLast('/').ifBlank { act.description }}...")
+                }
+                val (resMsg, triggersDialog) = runAiActionSuspend(act)
+                if (triggersDialog) openedDialog = true
+                updateAiAction(messageId, act.id) {
+                    it.copy(applied = true, resultMessage = resMsg)
+                }
+                val label = act.path.ifBlank { act.command }.ifBlank { act.description }
+                reports += "- ${act.actionType} ($label): $resMsg"
+            }
+            syncAndSaveActiveSession()
+            refreshBoth()
+            toast("Applied ${pending.size} action(s)")
+
+            val state = _uiState.value
+            val msg = state.aiMessages.firstOrNull { it.id == messageId }
+            val stillPending = msg?.actions?.any { !it.applied && !it.dismissed } == true
+            val shouldContinue = !openedDialog &&
+                !stillPending &&
+                state.aiContinueRound < MAX_AI_CONTINUE_ROUNDS &&
+                (forceContinueAfter || ((state.aiAutoContinue || state.aiAutoApplyAndContinue) && msg?.wantsContinue == true))
+
+            if (shouldContinue && (!state.aiIsBusy || alreadyBusy)) {
+                val nextRound = state.aiContinueRound + 1
+                val reportPrompt = buildString {
+                    appendLine("[Applied Actions Report — Phase $nextRound]")
+                    reports.forEach { appendLine(it) }
+                    val reason = msg?.continueReason
+                    if (!reason.isNullOrBlank()) {
+                        appendLine("Planned next phase: $reason")
+                    }
+                    appendLine()
+                    appendLine("These actions have now been applied on the device. Immediately proceed with the next phase (implement remaining modules, physics/logic, wiring, and verification). Emit complete <<<DUALDEX_ACTION blocks (plus <<<DUALDEX_CONTINUE if more phases remain), or summarize the completed, verified result if everything is now 100% done.")
+                }
+                launchAiTurn(promptCore = reportPrompt, continueRound = nextRound)
+            } else {
+                _uiState.update { it.copy(aiIsBusy = false, aiStreamingStatus = null) }
             }
         }
     }
 
     fun applyAiAction(messageId: String, action: AiProposedAction) {
         if (action.applied || action.dismissed) return
+        viewModelScope.launch {
+            val (resMsg, openedDialog) = runAiActionSuspend(action)
+            updateAiAction(messageId, action.id) {
+                it.copy(applied = true, resultMessage = resMsg)
+            }
+            syncAndSaveActiveSession()
+            toast(resMsg)
+            refreshBoth()
+
+            val state = _uiState.value
+            val msg = state.aiMessages.firstOrNull { it.id == messageId }
+            val stillPending = msg?.actions?.any { !it.applied && !it.dismissed } == true
+            if (!openedDialog &&
+                !stillPending &&
+                (state.aiAutoContinue || state.aiAutoApplyAndContinue) &&
+                msg?.wantsContinue == true &&
+                state.aiContinueRound < MAX_AI_CONTINUE_ROUNDS &&
+                !state.aiIsBusy
+            ) {
+                continueAiTask(msg.continueReason)
+            }
+        }
+    }
+
+    private suspend fun runAiActionSuspend(action: AiProposedAction): Pair<String, Boolean> {
         val activePath = (_uiState.value.focusedPane.location as? VfsLocation.Local)?.path
             ?: repo.workspaceDir.absolutePath
         val useRoot = _uiState.value.rootModeEnabled
         val useShizuku = _uiState.value.shizukuModeEnabled
         val rootAvail = _uiState.value.rootAvailable
+        var openedDialog = false
 
-        viewModelScope.launch {
-            val resMsg: String = runCatching {
-                when (action.actionType) {
-                    "create_file" -> {
-                        val target = File(action.path.ifBlank { return@runCatching "Missing file path" })
-                        if (target.parentFile?.exists() == true && target.parentFile?.canWrite() == true) {
-                            target.writeText(action.content, Charsets.UTF_8)
-                            "Created ${target.name}"
-                        } else {
-                            repo.writeText(target.absolutePath, null, action.content, useRoot, useShizuku)
-                                .getOrThrow()
-                            "Created ${target.name}"
-                        }
+        val resMsg: String = runCatching {
+            when (action.actionType) {
+                "create_file" -> {
+                    if (action.path.isBlank()) return@runCatching "Missing file path"
+                    val target = resolveAiTargetFile(action.path, activePath)
+                    target.parentFile?.mkdirs()
+                    if (target.parentFile?.exists() == true && target.parentFile?.canWrite() == true) {
+                        target.writeText(action.content, Charsets.UTF_8)
+                        "Created ${target.name} (${action.content.length} chars)"
+                    } else {
+                        repo.writeText(target.absolutePath, null, action.content, useRoot, useShizuku)
+                            .getOrThrow()
+                        "Created ${target.name} (${action.content.length} chars)"
                     }
-                    "edit_file" -> {
-                        val target = File(action.path.ifBlank { return@runCatching "Missing file path" })
-                        if (target.exists() && target.canRead() && target.canWrite()) {
-                            runCatching { target.copyTo(File("${target.absolutePath}.bak"), overwrite = true) }
-                            target.writeText(action.content, Charsets.UTF_8)
-                            "Updated ${target.name} (.bak saved)"
-                        } else {
-                            repo.writeText(target.absolutePath, null, action.content, useRoot, useShizuku)
-                                .getOrThrow()
-                            "Updated ${target.name}"
-                        }
+                }
+                "edit_file" -> {
+                    if (action.path.isBlank()) return@runCatching "Missing file path"
+                    val target = resolveAiTargetFile(action.path, activePath)
+                    target.parentFile?.mkdirs()
+                    if (target.exists() && target.canRead() && target.canWrite()) {
+                        runCatching { target.copyTo(File("${target.absolutePath}.bak"), overwrite = true) }
+                        target.writeText(action.content, Charsets.UTF_8)
+                        "Updated ${target.name} (.bak saved)"
+                    } else {
+                        repo.writeText(target.absolutePath, null, action.content, useRoot, useShizuku)
+                            .getOrThrow()
+                        "Updated ${target.name}"
                     }
-                    "create_folder" -> {
-                        val target = File(action.path.ifBlank { return@runCatching "Missing folder path" })
+                }
+                "create_folder" -> {
+                    if (action.path.isBlank()) return@runCatching "Missing folder path"
+                    val target = resolveAiTargetFile(action.path, activePath)
+                    if (target.mkdirs() || target.exists()) {
+                        "Created folder ${target.name}/"
+                    } else {
                         val parent = target.parent ?: activePath
                         repo.createLocalFolder(parent, target.name, useRoot, useShizuku).getOrThrow()
                         "Created folder ${target.name}/"
                     }
-                    "rename_file" -> {
-                        val target = File(action.path.ifBlank { return@runCatching "Missing source path" })
-                        if (action.newName.isBlank()) return@runCatching "Missing new_name"
-                        val entry = FileEntry(
-                            id = target.absolutePath,
-                            name = target.name,
-                            path = target.absolutePath,
-                            isDirectory = target.isDirectory,
-                            sizeBytes = if (target.isFile) target.length() else 0L,
-                            lastModified = target.lastModified(),
-                            category = FileRepository.classifyFile(target.name)
-                        )
-                        repo.renameEntry(entry, action.newName, useRoot, useShizuku).getOrThrow()
-                        "Renamed to ${action.newName}"
-                    }
-                    "delete_file" -> {
-                        val target = File(action.path.ifBlank { return@runCatching "Missing path" })
-                        val entry = FileEntry(
-                            id = target.absolutePath,
-                            name = target.name,
-                            path = target.absolutePath,
-                            isDirectory = target.isDirectory,
-                            sizeBytes = if (target.isFile) target.length() else 0L,
-                            lastModified = target.lastModified(),
-                            category = FileRepository.classifyFile(target.name)
-                        )
-                        repo.deleteEntries(listOf(entry), useRoot, useShizuku).getOrThrow()
-                        "Deleted ${target.name}"
-                    }
-                    "patch_apk_sdk" -> {
-                        val target = File(action.path.ifBlank { return@runCatching "Missing APK path" })
-                        if (!target.exists()) return@runCatching "APK not found: ${target.path}"
-                        val suffix = buildString {
-                            if (action.targetSdk != null) append("_sdk${action.targetSdk}")
-                            if (action.minSdk != null) append("_min${action.minSdk}")
-                            append("_unsigned.apk")
-                        }
-                        val outDir = if (target.parentFile?.canWrite() == true) target.parentFile!! else File(activePath)
-                        val destFile = File(outDir, "${target.nameWithoutExtension}$suffix")
-                        val msg = ApkToolkit.patchApkSdkAndRepack(
-                            apkPath = target.absolutePath,
-                            newMinSdk = action.minSdk,
-                            newTargetSdk = action.targetSdk,
-                            destFile = destFile
-                        ).getOrThrow()
-                        // Open signer dialog right away so user can sign after stripping!
-                        openApkSignDialog(destFile.absolutePath, destFile.name)
-                        msg
-                    }
-                    "strip_apk_signature" -> {
-                        val target = File(action.path.ifBlank { return@runCatching "Missing APK path" })
-                        val outDir = if (target.parentFile?.canWrite() == true) target.parentFile!! else File(activePath)
-                        val destFile = File(outDir, "${target.nameWithoutExtension}_unsigned.apk")
-                        val rep = ApkToolkit.optimizeAndRepack(target.absolutePath, stripSignatures = true, destFile = destFile).getOrThrow()
-                        "Stripped ${rep.strippedEntries} signature file(s) → ${rep.outputFile.name}"
-                    }
-                    "sign_apk" -> {
-                        val target = File(action.path.ifBlank { return@runCatching "Missing APK path" })
-                        if (!target.exists()) return@runCatching "APK not found: ${target.path}"
-                        openApkSignDialog(target.absolutePath, target.name)
-                        "Opened Signer dialog for ${target.name}"
-                    }
-                    "read_logcat" -> {
-                        val backend = when {
-                            useRoot && rootAvail -> ShellBackend.ROOT_SU
-                            useShizuku && ShizukuManager.isReady() -> ShellBackend.SHIZUKU
-                            else -> ShellBackend.LOCAL_SH
-                        }
-                        val out = TermuxHelper.runCommand("logcat -d -t 200 -v time", "/", backend, timeoutSec = 15L)
-                        val filter = action.command.trim().lowercase()
-                        val filtered = out.stdout.lineSequence()
-                            .filter { filter.isEmpty() || it.lowercase().contains(filter) }
-                            .toList()
-                            .takeLast(120)
-                            .joinToString("\n")
-                        if (filtered.isNotBlank()) {
-                            _uiState.update {
-                                it.copy(
-                                    aiContextLabel = "Logcat (${filter.ifBlank { "latest" }})",
-                                    aiContextBody = filtered.take(10_000)
-                                )
-                            }
-                            "Attached ${filtered.lines().size} logcat line(s) as context — ask me to fix the crash."
-                        } else {
-                            "No matching logcat lines found via ${backend.label}."
-                        }
-                    }
-                    "run_command" -> {
-                        val backend = when {
-                            useRoot && rootAvail -> ShellBackend.ROOT_SU
-                            useShizuku && ShizukuManager.isReady() -> ShellBackend.SHIZUKU
-                            else -> ShellBackend.LOCAL_SH
-                        }
-                        val out = TermuxHelper.runCommand(action.command, activePath, backend)
-                        val body = out.stdout.ifBlank { out.stderr }.take(240).trim()
-                        if (out.isSuccess) {
-                            "[${backend.label} ok] ${body.ifBlank { "exit 0" }}"
-                        } else {
-                            "[${backend.label} exit ${out.exitCode}] ${body.ifBlank { "failed" }}"
-                        }
-                    }
-                    else -> "Unsupported action: ${action.actionType}"
                 }
-            }.getOrElse { err ->
-                "Failed: ${err.message ?: "unknown error"}"
+                "rename_file" -> {
+                    if (action.path.isBlank()) return@runCatching "Missing source path"
+                    val target = resolveAiTargetFile(action.path, activePath)
+                    if (action.newName.isBlank()) return@runCatching "Missing new_name"
+                    val entry = FileEntry(
+                        id = target.absolutePath,
+                        name = target.name,
+                        path = target.absolutePath,
+                        isDirectory = target.isDirectory,
+                        sizeBytes = if (target.isFile) target.length() else 0L,
+                        lastModified = target.lastModified(),
+                        category = FileRepository.classifyFile(target.name)
+                    )
+                    repo.renameEntry(entry, action.newName, useRoot, useShizuku).getOrThrow()
+                    "Renamed to ${action.newName}"
+                }
+                "delete_file" -> {
+                    if (action.path.isBlank()) return@runCatching "Missing path"
+                    val target = resolveAiTargetFile(action.path, activePath)
+                    val entry = FileEntry(
+                        id = target.absolutePath,
+                        name = target.name,
+                        path = target.absolutePath,
+                        isDirectory = target.isDirectory,
+                        sizeBytes = if (target.isFile) target.length() else 0L,
+                        lastModified = target.lastModified(),
+                        category = FileRepository.classifyFile(target.name)
+                    )
+                    repo.deleteEntries(listOf(entry), useRoot, useShizuku).getOrThrow()
+                    "Deleted ${target.name}"
+                }
+                "patch_apk_sdk" -> {
+                    if (action.path.isBlank()) return@runCatching "Missing APK path"
+                    val target = resolveAiTargetFile(action.path, activePath)
+                    if (!target.exists()) return@runCatching "APK not found: ${target.path}"
+                    val suffix = buildString {
+                        if (action.targetSdk != null) append("_sdk${action.targetSdk}")
+                        if (action.minSdk != null) append("_min${action.minSdk}")
+                        append("_unsigned.apk")
+                    }
+                    val outDir = if (target.parentFile?.canWrite() == true) target.parentFile!! else File(activePath)
+                    val destFile = File(outDir, "${target.nameWithoutExtension}$suffix")
+                    val msg = ApkToolkit.patchApkSdkAndRepack(
+                        apkPath = target.absolutePath,
+                        newMinSdk = action.minSdk,
+                        newTargetSdk = action.targetSdk,
+                        destFile = destFile
+                    ).getOrThrow()
+                    openedDialog = true
+                    openApkSignDialog(destFile.absolutePath, destFile.name)
+                    msg
+                }
+                "strip_apk_signature" -> {
+                    if (action.path.isBlank()) return@runCatching "Missing APK path"
+                    val target = resolveAiTargetFile(action.path, activePath)
+                    val outDir = if (target.parentFile?.canWrite() == true) target.parentFile!! else File(activePath)
+                    val destFile = File(outDir, "${target.nameWithoutExtension}_unsigned.apk")
+                    val rep = ApkToolkit.optimizeAndRepack(target.absolutePath, stripSignatures = true, destFile = destFile).getOrThrow()
+                    "Stripped ${rep.strippedEntries} signature file(s) → ${rep.outputFile.name}"
+                }
+                "sign_apk" -> {
+                    if (action.path.isBlank()) return@runCatching "Missing APK path"
+                    val target = resolveAiTargetFile(action.path, activePath)
+                    if (!target.exists()) return@runCatching "APK not found: ${target.path}"
+                    openedDialog = true
+                    openApkSignDialog(target.absolutePath, target.name)
+                    "Opened Signer dialog for ${target.name}"
+                }
+                "read_logcat" -> {
+                    val backend = when {
+                        useRoot && rootAvail -> ShellBackend.ROOT_SU
+                        useShizuku && ShizukuManager.isReady() -> ShellBackend.SHIZUKU
+                        else -> ShellBackend.LOCAL_SH
+                    }
+                    val out = TermuxHelper.runCommand("logcat -d -t 200 -v time", "/", backend, timeoutSec = 15L)
+                    val filter = action.command.trim().lowercase()
+                    val filtered = out.stdout.lineSequence()
+                        .filter { filter.isEmpty() || it.lowercase().contains(filter) }
+                        .toList()
+                        .takeLast(120)
+                        .joinToString("\n")
+                    if (filtered.isNotBlank()) {
+                        _uiState.update {
+                            it.copy(
+                                aiContextLabel = "Logcat (${filter.ifBlank { "latest" }})",
+                                aiContextBody = filtered.take(10_000)
+                            )
+                        }
+                        "Attached ${filtered.lines().size} logcat line(s) as context — ask me to fix the crash."
+                    } else {
+                        "No matching logcat lines found via ${backend.label}."
+                    }
+                }
+                "run_command" -> {
+                    val backend = when {
+                        useRoot && rootAvail -> ShellBackend.ROOT_SU
+                        useShizuku && ShizukuManager.isReady() -> ShellBackend.SHIZUKU
+                        else -> ShellBackend.LOCAL_SH
+                    }
+                    val out = TermuxHelper.runCommand(action.command, activePath, backend)
+                    val body = out.stdout.ifBlank { out.stderr }.take(600).trim()
+                    if (out.isSuccess) {
+                        "[${backend.label} ok] ${body.ifBlank { "exit 0" }}"
+                    } else {
+                        "[${backend.label} exit ${out.exitCode}] ${body.ifBlank { "failed" }}"
+                    }
+                }
+                else -> "Unsupported action: ${action.actionType}"
             }
-
-            updateAiAction(messageId, action.id) {
-                it.copy(applied = true, resultMessage = resMsg)
-            }
-            toast(resMsg)
-            refreshBoth()
+        }.getOrElse { err ->
+            "Failed: ${err.message ?: "unknown error"}"
         }
+        return resMsg to openedDialog
     }
 
     fun dismissAiAction(messageId: String, actionId: String) {
@@ -3177,6 +3582,8 @@ class DualDexViewModel(application: Application) : AndroidViewModel(application)
     }
 
     companion object {
+        private const val MAX_AI_CONTINUE_ROUNDS = 6
+
         /**
          * Pure range-selection helper for MT Manager-style horizontal swipe-to-select.
          * Returns Pair(updatedSelectedIds, nextAnchorId).

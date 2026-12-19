@@ -203,4 +203,111 @@ class AiAndPopupTest {
         assertTrue(adb.any { it.second.contains("adb pair") })
         assertTrue(adb.any { it.second.contains("getenforce") })
     }
+
+    @Test
+    fun parseActionBlocks_handlesFencedJsonAndTripleGreaterThanInCode() {
+        val raw = """
+            Creating physics bitmask helper.
+            <<<DUALDEX_ACTION
+            ```json
+            {"action":"create_file","path":"src/Physics.kt","content":"fun shift(v: Int) = v >>> 1\n","description":"Bitwise physics"}
+            ```
+            >>>
+            <<<DUALDEX_CONTINUE
+            {"reason":"Build collision solver next"}
+            >>>
+        """.trimIndent()
+
+        val actions = AiAssistant.parseActionBlocks(raw)
+        assertEquals(1, actions.size)
+        assertEquals("src/Physics.kt", actions[0].path)
+        assertTrue(actions[0].content.contains("v >>> 1"))
+
+        assertEquals("Build collision solver next", AiAssistant.parseContinueSignal(raw))
+
+        val clean = AiAssistant.stripControlBlocksForDisplay(raw)
+        assertTrue(clean.contains("Creating physics bitmask helper."))
+        assertFalse(clean.contains("DUALDEX_ACTION"))
+        assertFalse(clean.contains("DUALDEX_CONTINUE"))
+        assertFalse(clean.contains("Physics.kt"))
+    }
+
+    @Test
+    fun detectImplicitContinuation_andTransientErrorHandling_workCorrectly() {
+        val dummyAction = com.example.data.AiProposedAction(
+            id = "a1",
+            actionType = "create_file",
+            path = "Game.kt",
+            content = "class Game"
+        )
+        assertTrue(
+            AiAssistant.detectImplicitContinuation(
+                "تم إنشاء الهيكل الأساسي للعبة في مجلدك، وسنستمر بعدها بتطوير نظام الفيزياء بالكامل.",
+                listOf(dummyAction)
+            )
+        )
+        assertFalse(
+            AiAssistant.detectImplicitContinuation(
+                "تم إنشاء الملف بنجاح وانتهى المطلوب.",
+                listOf(dummyAction)
+            )
+        )
+
+        assertTrue(AiAssistant.isTransientAiFailure(RuntimeException("Something unexpected happened.")))
+        assertFalse(AiAssistant.isTransientAiFailure(RuntimeException("HTTP 403 App Check token rejected")))
+    }
+
+    @Test
+    fun aiSessionStore_persistsMultipleConversationsActionsAndDerivesTitles() {
+        val tempFile = kotlin.io.path.createTempFile("ai_sessions_test", ".json").toFile()
+        try {
+            val userMsg = com.example.data.AiChatMessage(
+                id = "u1",
+                isUser = true,
+                text = "Build a complete 2D physics arcade game in Kotlin with collisions"
+            )
+            val modelMsg = com.example.data.AiChatMessage(
+                id = "m1",
+                isUser = false,
+                text = "Created game core.",
+                actions = listOf(
+                    com.example.data.AiProposedAction(
+                        id = "act1",
+                        actionType = "create_file",
+                        path = "/tmp/Game.kt",
+                        content = "class Game",
+                        description = "Write Game.kt",
+                        applied = true,
+                        resultMessage = "Created Game.kt (10 chars)"
+                    )
+                ),
+                wantsContinue = true,
+                continueReason = "Implement physics engine"
+            )
+            val title = com.example.data.AiSessionStore.deriveTitle(listOf(userMsg, modelMsg))
+            assertTrue(title.startsWith("Build a complete 2D physics"))
+            assertTrue(title.length <= 40)
+
+            val session1 = com.example.data.AiChatSession(
+                id = "s1",
+                title = title,
+                createdAt = 1000L,
+                updatedAt = 2000L,
+                messages = listOf(userMsg, modelMsg)
+            )
+            val session2 = com.example.data.AiSessionStore.createEmptySession(now = 3000L)
+
+            com.example.data.AiSessionStore.saveSessions(tempFile, listOf(session1, session2))
+            val loaded = com.example.data.AiSessionStore.loadSessions(tempFile)
+            assertEquals(2, loaded.size)
+            assertEquals(session2.id, loaded[0].id)
+            assertEquals("s1", loaded[1].id)
+            assertEquals(2, loaded[1].messages.size)
+            assertTrue(loaded[1].messages[1].actions[0].applied)
+            assertTrue(loaded[1].messages[1].wantsContinue)
+            assertEquals("Implement physics engine", loaded[1].messages[1].continueReason)
+        } finally {
+            tempFile.delete()
+        }
+    }
 }
