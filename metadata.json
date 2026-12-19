@@ -1,0 +1,6 @@
+{
+  "name": "DualDex",
+  "description": "Dual-pane Android file manager, archive browser, APK inspector, code editor, hex editor, and diff toolkit.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
