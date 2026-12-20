@@ -3,6 +3,26 @@ const WINDOW_MS = 60_000;
 const LIMIT = 12;
 const clients = new Map();
 
+function extractText(result) {
+  if (typeof result === 'string') return result;
+  const candidates = [
+    result?.response,
+    result?.result?.response,
+    result?.choices?.[0]?.message?.content,
+    result?.result?.choices?.[0]?.message?.content,
+    result?.output_text,
+    result?.text
+  ];
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.trim()) return value;
+    if (Array.isArray(value)) {
+      const text = value.map(part => typeof part === 'string' ? part : part?.text || '').join('');
+      if (text.trim()) return text;
+    }
+  }
+  return '';
+}
+
 export default {
   async fetch(request, env) {
     const cors = {
@@ -55,16 +75,25 @@ export default {
     ].filter(Boolean).join('\n\n');
     const requestId = crypto.randomUUID();
     try {
-      const result = await env.AI.run(MODEL, { prompt, max_tokens: 500, temperature: 0.5 });
-      const reply = typeof result === 'string' ? result : (result?.response ?? result?.result?.response);
-      if (typeof reply !== 'string' || !reply.trim()) {
-        console.error('Workers AI returned empty output', { requestId });
-        return json({ error: 'Model returned an empty response', requestId }, 502);
+      const result = await env.AI.run(MODEL, {
+        prompt,
+        max_completion_tokens: 500,
+        temperature: 0.5,
+        chat_template_kwargs: { enable_thinking: false }
+      });
+      const reply = extractText(result);
+      if (!reply.trim()) {
+        console.error('Workers AI returned no text', {
+          requestId,
+          resultType: typeof result,
+          resultKeys: result && typeof result === 'object' ? Object.keys(result).slice(0,20) : []
+        });
+        return json({ error: 'Model returned no readable text', requestId, model: MODEL }, 502);
       }
       return json({ reply: reply.trim(), model: MODEL, requestId });
     } catch (error) {
       console.error('Workers AI invocation failed', { requestId, name: error?.name, message: String(error?.message || error).slice(0,300) });
-      return json({ error: 'AI service temporarily unavailable', requestId, diagnostic: String(error?.message || error).slice(0,250) }, 502);
+      return json({ error: 'AI service temporarily unavailable', requestId, model: MODEL, diagnostic: String(error?.message || error).slice(0,250) }, 502);
     }
   }
 };
