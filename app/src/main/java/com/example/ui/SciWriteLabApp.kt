@@ -91,7 +91,7 @@ fun SciWriteLabApp() {
                             {
                                 prefs.edit().putString("title", title).putString("body", body).putString("kind", kind).putBoolean("saved", true).apply()
                                 saved = true
-                            }, { report = reviewText(title, body) })
+                            }, { report = reviewText(title, body, kind) })
                         Tab.PROFILE -> Profile(done.size, title, body, saved, { tab = Tab.WRITE }, { tab = Tab.COURSE })
                     }
                 }
@@ -226,7 +226,7 @@ fun SciWriteLabApp() {
         }
     }
 }
-private fun reviewText(title: String, body: String): String = WritingIntelligence.analyze(title, body, "مقال قصصي").report
+private fun reviewText(title: String, body: String, kind: String): String = WritingIntelligence.analyze(title, body, kind).report
 
 @Composable private fun Profile(done: Int, title: String, body: String, saved: Boolean, write: () -> Unit, course: () -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(17.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
