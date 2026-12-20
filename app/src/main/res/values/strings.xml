@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">DualDex</string>
+    <string name="app_name">SciWrite Lab</string>
     <string name="cd_drawer_open">Open navigation drawer</string>
     <string name="cd_parent_dir">Go to parent folder</string>
     <string name="cd_bookmark_toggle">Toggle bookmark</string>
@@ -18,5 +18,5 @@
     <string name="cd_redo">Redo</string>
     <string name="cd_find_replace">Find and replace</string>
     <string name="cd_more_options">More options</string>
-    <string name="developer_credit">Imad nasme &amp; syrian</string>
+    <string name="developer_credit">SciWrite Lab</string>
 </resources>
