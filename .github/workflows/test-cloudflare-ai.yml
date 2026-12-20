@@ -1,0 +1,69 @@
+name: Test Cloudflare AI API
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-cloudflare-ai:
+    name: Verify token and chat with Workers AI
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify Cloudflare API token
+        env:
+          CF_API_TOKEN: ${{ secrets.AUTH_CLOUDFLARE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CF_API_TOKEN:-}" ]; then
+            echo "::error::GitHub secret AUTH_CLOUDFLARE is missing."
+            exit 1
+          fi
+
+          status="$(curl --silent --show-error \
+            --output /tmp/cf-verify.json \
+            --write-out '%{http_code}' \
+            --request GET \
+            "https://api.cloudflare.com/client/v4/user/tokens/verify" \
+            --header "Authorization: Bearer ${CF_API_TOKEN}" \
+            --header "Content-Type: application/json")"
+
+          echo "Cloudflare token verification HTTP status: ${status}"
+          if [ "${status}" != "200" ] || ! jq -e '.success == true and .result.status == "active"' /tmp/cf-verify.json >/dev/null; then
+            echo "::error::Cloudflare token verification failed. Check AUTH_CLOUDFLARE and its permissions."
+            jq '{success, errors}' /tmp/cf-verify.json
+            exit 1
+          fi
+          echo "Cloudflare API token is valid and active."
+
+      - name: Send a real prompt to the AI Worker
+        run: |
+          set -euo pipefail
+          cat > /tmp/ai-request.json <<'JSON'
+          {
+            "message": "أجب بالعربية: اشرح باختصار ما هو التواصل العلمي، واذكر مثالاً واحداً.",
+            "history": []
+          }
+          JSON
+
+          status="$(curl --silent --show-error \
+            --output /tmp/ai-response.json \
+            --write-out '%{http_code}' \
+            --max-time 120 \
+            --request POST \
+            "https://sciwrite-lab-ai.nasmeimad.workers.dev/api/chat" \
+            --header "Content-Type: application/json" \
+            --data-binary @/tmp/ai-request.json)"
+
+          echo "AI Worker HTTP status: ${status}"
+          if [ "${status}" != "200" ] || ! jq -e '.reply | strings | length > 0' /tmp/ai-response.json >/dev/null; then
+            echo "::error::AI Worker did not return a valid non-empty reply."
+            jq '{error, message, model}' /tmp/ai-response.json 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Workers AI replied successfully:"
+          jq -r '.reply' /tmp/ai-response.json
+          echo "Model: $(jq -r '.model // "not reported"' /tmp/ai-response.json)"
