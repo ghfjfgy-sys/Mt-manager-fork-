@@ -226,17 +226,7 @@ fun SciWriteLabApp() {
         }
     }
 }
-private fun reviewText(title: String, body: String): String {
-    val words = body.trim().split(Regex("\\s+")).count { it.isNotBlank() }
-    val paragraphs = body.split(Regex("\\n\\s*\\n")).count { it.isNotBlank() }
-    val checks = listOf(
-        if (title.trim().length >= 12) "✓ العنوان واضح نسبياً." else "• اجعل العنوان أكثر تحديداً.",
-        if (words >= 120) "✓ طول المسودة مناسب للمراجعة." else "• وسّع المسودة؛ عدد الكلمات الحالي: " + words,
-        if (paragraphs >= 3) "✓ النص مقسم إلى فقرات." else "• قسّم النص إلى ثلاث فقرات أو أكثر.",
-        if (Regex("https?://|doi|المراجع|reference", RegexOption.IGNORE_CASE).containsMatchIn(body)) "✓ توجد إشارة إلى مرجع." else "• أضف روابط للمصادر العلمية الأصلية."
-    )
-    return "عدد الكلمات: " + words + "\nعدد الفقرات: " + paragraphs + "\n\n" + checks.joinToString("\n")
-}
+private fun reviewText(title: String, body: String): String = WritingIntelligence.analyze(title, body, "مقال قصصي").report
 
 @Composable private fun Profile(done: Int, title: String, body: String, saved: Boolean, write: () -> Unit, course: () -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(17.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
