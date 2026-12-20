@@ -65,7 +65,7 @@ jobs:
           echo "AI Worker HTTP status: ${status}"
           if [ "${status}" != "200" ] || ! jq -e '.reply | strings | length > 0' /tmp/ai-response.json >/dev/null; then
             echo "::error::AI Worker did not return a valid non-empty reply."
-            jq '{error, message, model}' /tmp/ai-response.json 2>/dev/null || true
+            jq '{error, diagnostic, requestId, model}' /tmp/ai-response.json 2>/dev/null || cat /tmp/ai-response.json
             exit 1
           fi
 
