@@ -42,7 +42,7 @@ private val weeks = listOf(
     Week(7, "أخلاقيات النشر والتواصل", "الدقة والمسؤولية", "التعامل مع عدم اليقين، تجنب المبالغة، نسب الأفكار، الاقتباس، وتصحيح الأخطاء.", "راجع نصاً علمياً وحدد مخاطر التهويل أو التضليل."),
     Week(8, "مشروع التخرج والنشر", "ابنِ ملفك المهني", "اختيار أفضل عمل، كتابة نبذة الكاتب، تجهيز الملف للنشر، وبناء معرض أعمال.", "جهز النسخ النهائية من الأنواع الثلاثة وملف إنجازاتك.")
 )
-private enum class Tab(val title: String) { HOME("الرئيسية"), COURSE("المنهج"), WRITE("الكتابة"), AI("المساعد"), PROFILE("ملفي") }
+private enum class Tab(val title: String) { HOME("الرئيسية"), COURSE("المنهج"), WRITE("الكتابة"), PROFILE("ملفي") }
 
 @Composable
 fun SciWriteLabApp() {
@@ -70,7 +70,6 @@ fun SciWriteLabApp() {
                                 Tab.HOME -> Icons.Default.Home
                                 Tab.COURSE -> Icons.Default.MenuBook
                                 Tab.WRITE -> Icons.Default.EditNote
-                                Tab.AI -> Icons.Default.AutoAwesome
                                 Tab.PROFILE -> Icons.Default.Person
                             }
                             NavigationBarItem(selected = tab == item, onClick = { tab = item; lessonOpen = false }, icon = { Icon(icon, null) }, label = { Text(item.title, fontSize = 10.sp) })
@@ -93,7 +92,6 @@ fun SciWriteLabApp() {
                                 prefs.edit().putString("title", title).putString("body", body).putString("kind", kind).putBoolean("saved", true).apply()
                                 saved = true
                             }, { report = reviewText(title, body) })
-                        Tab.AI -> AssistantScreen()
                         Tab.PROFILE -> Profile(done.size, title, body, saved, { tab = Tab.WRITE }, { tab = Tab.COURSE })
                     }
                 }
