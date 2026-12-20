@@ -1,0 +1,1 @@
+SciWrite Lab Android CI trigger. See `.github/workflows/sciwrite-android.yml` for the verified build pipeline.
