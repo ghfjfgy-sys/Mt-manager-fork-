@@ -2,6 +2,11 @@ name: Test Cloudflare AI API
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - feature/sciwrite-lab-academy
+    paths:
+      - .github/workflows/test-cloudflare-ai.yml
 
 permissions:
   contents: read
