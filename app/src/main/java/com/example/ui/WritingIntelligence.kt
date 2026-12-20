@@ -7,8 +7,8 @@ internal object WritingIntelligence {
     fun analyze(title: String, body: String, kind: String): Result {
         val clean = body.trim()
         val words = Regex("[\\p{L}\\p{N}]+").findAll(clean).map { it.value }.toList()
-        val paragraphs = clean.split(Regex("\\n\\s*\\n")).filter { it.isNotBlank() }
-        val sentences = clean.split(Regex("[.!؟?]+|\\n")).map { it.trim() }.filter { it.length > 2 }
+        val paragraphs = clean.split(Regex("\n\\s*\n")).filter { it.isNotBlank() }
+        val sentences = clean.split(Regex("[.!؟?]+|\n")).map { it.trim() }.filter { it.length > 2 }
         val hasSource = Regex("https?://|doi\\s*:|المراجع|المصدر|المصادر|reference", RegexOption.IGNORE_CASE).containsMatchIn(clean)
         val hasCitation = Regex("\\[[0-9]{1,3}]|\\([A-Z][A-Za-z-]+,?\\s*20[0-9]{2}\\)").containsMatchIn(clean)
         val overclaims = listOf("يثبت بشكل قاطع", "بلا أي شك", "يعالج جميع", "دائماً", "مستحيل", "الأفضل في العالم", "100%").filter { clean.contains(it, true) }
@@ -45,11 +45,11 @@ internal object WritingIntelligence {
         val finalScore = score.coerceIn(0, 100)
         val report = buildString {
             append("تقييم بنيوي إرشادي: " + finalScore + "/100")
-            append("\\nالكلمات: " + words.size + " • الفقرات: " + paragraphs.size + " • الجمل: " + sentences.size)
-            append("\\n\\nنقاط جيدة\\n" + strengths.joinToString("\\n") { "✓ " + it }.ifBlank { "لا توجد نقاط كافية بعد." })
-            append("\\n\\nأولويات التحسين\\n" + findings.joinToString("\\n") { "• " + it })
-            append("\\n\\nتوجيه حسب النوع\\n" + kindAdvice)
-            append("\\n\\nحدود الفحص: قواعد محلية لا تحكم على صحة النتائج أو أصالة النص أو جودة المصادر. لا يتم إرسال كتابتك إلى أي خادم.")
+            append("\nالكلمات: " + words.size + " • الفقرات: " + paragraphs.size + " • الجمل: " + sentences.size)
+            append("\n\nنقاط جيدة\n" + strengths.joinToString("\n") { "✓ " + it }.ifBlank { "لا توجد نقاط كافية بعد." })
+            append("\n\nأولويات التحسين\n" + findings.joinToString("\n") { "• " + it })
+            append("\n\nتوجيه حسب النوع\n" + kindAdvice)
+            append("\n\nحدود الفحص: قواعد محلية لا تحكم على صحة النتائج أو أصالة النص أو جودة المصادر. لا يتم إرسال كتابتك إلى أي خادم.")
         }
         return Result(finalScore, report)
     }
